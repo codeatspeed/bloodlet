@@ -176,7 +176,7 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { Processes, std.sys.Fs, std
         return 2
     }
     let ws = host.size()
-    let rt = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+    let rt = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, terminal_caps(), cfg)
     rt.note_host_size(ws)
     let buf: [u8; 256] = [0; 256]
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
@@ -185,6 +185,8 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { Processes, std.sys.Fs, std
     let look = last
     // The first frame goes out before any log is opened, so the screen is never blank.
     let first = true
+    let reports = may_report()
+    let reporter = Reporter {}
     loop {
         if !host.is_tty() { break }
         if rt.modes.want != 0 { if !host.apply(mut rt.modes) { break } }
@@ -206,6 +208,7 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { Processes, std.sys.Fs, std
             draw(mut rt, mut a, now)
             if !rt.flush(mut host) { break }
             if a.take_bell() && !o.silent { if !host.write("\x07") { break } }
+            if reports && !first && !a.more { let report = reporter.next(a.engine); if report.len() > 0 && !host.write(report) { break } }
             next = if first || a.more { now } else { now + a.frame_ns() }
             first = false
         }
@@ -225,5 +228,6 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { Processes, std.sys.Fs, std
         }
         if !stay { break }
     }
+    if reports { host.write(REPORT_END) }
     terminal.Host.close(move host).to_u8()
 }

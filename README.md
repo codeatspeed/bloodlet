@@ -41,7 +41,7 @@ much of its limits is used, by your provider's own figures. A key shows dollars.
 
 ![Meters for a Claude Max plan and a Codex plan, with the 5-hour and weekly limits as bars](docs/plans.png)
 
-**Shows what is open now.** A new turn appears a moment after it is logged. Close a Claude Code or Codex session and it
+**Shows what is open now.** A new turn appears a moment after it is logged. Close a session and it
 leaves the list; press `c` to see it again.
 
 ![A Claude Code session is closed and leaves the list, and c brings it back as closed](docs/close.gif)
@@ -49,6 +49,9 @@ leaves the list; press `c` to see it again.
 **Shows subagents.** `t` puts them under the session that started them, each with its own cost.
 
 ![Pressing t lists the subagents of a session, and moving through them](docs/tree.gif)
+
+**Marks its tab.** In terminals that know the open [status protocol](https://www.superlogical.com/rex/docs/build/program-status),
+such as Rex and Tern, an alert also shows on Bloodlet's tab or pane, so you notice it from another one.
 
 **Finds a session.** `/` filters by agent, project or model as you type.
 
@@ -165,7 +168,7 @@ The script ([sh](site/public/install.sh), [PowerShell](site/public/install.ps1))
 | `src/readonly.blood` | the layer that refuses every write |
 | `src/account.blood`, `src/quota.blood` | who pays for each agent, and how much of a plan is used |
 | `src/pricing.blood`, `src/prices.blood` | prices checked by hand, and the list from [models.dev](https://models.dev) |
-| `src/ui/` | the terminal view, the blood, and native views inside Tern |
+| `src/ui/` | the terminal view, the blood, status reports, and native views inside Tern |
 | `src/snapshot.blood`, `src/demo.blood` | the JSON output, and the simulated loop |
 
 ## Development

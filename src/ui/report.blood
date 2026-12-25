@@ -1,0 +1,67 @@
+/// Tells the terminal how things stand, in the open Program Status Protocol (OSC 7501). Terminals that
+/// know it, Rex and Tern among them, mark the tab, so an alarm is seen from another one. The protocol
+/// needs no asking first: the rest skip it, as they skip any OSC they don't know.
+namespace bloodlet
+
+/// The report last sent, so each goes out once.
+pub struct Reporter { sent: str = "" }
+
+/// How things stand, in one report. An alarm waits for the user, which is what `blocked` means; it has
+/// no figures in it, as those change all the time.
+pub fn status_report(e: Engine) -> str {
+    let n: u64 = 0
+    let active: u64 = 0
+    let first = ""
+    for s in e.sessions {
+        if s.alert(e.now_ms) is .Some(k) {
+            if n == 0 { first = "${k.badge()} ${s.agent.label()} in ${s.project}" }
+            n += 1
+        }
+        if s.is_active(e.now_ms) { active += 1 }
+    }
+    let text = if n == 1 { first } else if n > 1 { "$n alerts, one of them $first" } else if active == 0 { "No agent is busy" } else if active == 1 { "1 agent is busy" } else { "$active agents are busy" }
+    let message = std.enc.base64_str(one_line(text), .Standard)
+    "\x1b]7501;state=${if n > 0 { "blocked" } else { "idle" }}:app=bloodlet:msg=$message\x1b\\"
+}
+
+/// The protocol throws away a report with a control character in it, those above ASCII included.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let buf = squash(text, 200)
+    let at: u64 = 0
+    while at < buf.len() {
+        let to = at + 1
+        while to < buf.len() && !buf.is_char_boundary(to) { to += 1 }
+        let b: [u8] = buf[at..to]
+        if !(b.len() == 2 && b[0] == 0xc2 && b[1] < 0xa0) { out.push(buf[at..to]) }
+        at = to
+    }
+    out
+}
+
+/// What to write to the terminal now, or "" when nothing changed.
+pub fn Reporter.next(mut r: Reporter, e: Engine) -> str {
+    let now = status_report(e)
+    if now == r.sent { return "" }
+    r.sent = now.clone()
+    now
+}
+
+/// Takes the report back when leaving.
+pub const REPORT_END: str = "\x1b]7501;state=clear\x1b\\"
+
+/// The bare consoles don't skip what they don't know; they print it.
+pub fn may_report() -> bool needs { std.sys.Env } { !((std.sys.Env.var("TERM") ?? "") is "linux" | "dumb") }
+
+/// Whether a terminal of this type shows any colour. Its own name says so where `COLORTERM` is missing,
+/// as it is over ssh.
+pub fn has_all_colors(term: str) -> bool {
+    for name in ["kitty", "ghostty", "rex", "alacritty", "foot", "wezterm", "contour"] { if term == name || term == "xterm-$name" || term.starts_with("$name-") { return true } }
+    false
+}
+
+pub fn terminal_caps() -> terminal.Caps needs { std.sys.Env } {
+    let caps = terminal.caps_from_env()
+    if caps.color == terminal.ColorDepth.C16 && has_all_colors(std.sys.Env.var("TERM") ?? "") { caps.color = terminal.ColorDepth.Truecolor }
+    caps
+}

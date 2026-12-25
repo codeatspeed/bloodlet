@@ -291,3 +291,39 @@ test "a narrow screen names the limit that will be reached first" {
     m.quota.week = g(90.0)
     assert meter_word(m, palette(true)).0 == "90% of 7d"
 }
+
+priv fn message_of(report: str) -> str {
+    let at = std.bytes.find(report, 0, report.len(), "msg=") + 4
+    try { std.text.from_utf8_lossy(std.enc.base64_decode_vec(report[at..report.len() - 2], .Standard)?.view_of()) } catch { std.Malformed { .. } => "broken" }
+}
+
+test "the terminal is told of an alarm once, and when it is over" {
+    let r = Reporter {}
+    let quiet = Engine.new(Pricing.new(), BASE)
+    let calm = r.next(quiet)
+    assert calm.starts_with("\x1b]7501;state=idle:app=bloodlet:msg=")
+    assert message_of(calm) == "No agent is busy"
+    assert r.next(quiet) == ""
+    let a = demo_app(9_000, true)
+    let loud = r.next(a.engine)
+    assert loud.starts_with("\x1b]7501;state=blocked:app=bloodlet:msg=")
+    assert message_of(loud).contains("LOOP!")
+    assert r.next(a.engine) == ""
+    assert r.next(quiet) == calm
+}
+
+test "a project's odd name can't break out of a report" {
+    let a = demo_app(9_000, true)
+    for s in mut a.engine.sessions { s.project = "a\x1b\\b\u{9c}c;d:é" }
+    let report = status_report(a.engine)
+    let m = message_of(report)
+    assert m.contains("bc;d:é")
+    assert !m.contains("\x1b")
+    let body: [u8] = report[2..report.len() - 2]
+    for c in body { assert c > ' ' && c < 0x7f }
+}
+
+test "terminals that show every colour are known by name" {
+    for t in ["xterm-rex", "xterm-kitty", "xterm-ghostty", "alacritty", "foot-extra"] { assert has_all_colors(t) }
+    for t in ["xterm", "xterm-256color", "linux", "screen", ""] { assert !has_all_colors(t) }
+}

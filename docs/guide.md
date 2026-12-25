@@ -195,6 +195,14 @@ cost, status (`running`, `idle`, `closed` or an alert), live alerts and subagent
 `schema` is 2 since version 0.2. `totals.billed_today_usd` replaced the old total, which added up money and
 subscriptions.
 
+## In your terminal's tabs
+
+While a session has an alert, Bloodlet tells the terminal so, and says when it is over. Terminals that know the
+open [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) can then mark
+the tab or pane Bloodlet is in, so you see it from another one. Rex and Tern do; others ignore it. There is nothing to
+set up. The report names the alert, the agent and the project, and stays in your terminal. `--silent` only turns off
+the bell. Inside tmux, screen or Zellij the report may not get through.
+
 ## Inside Tern
 
 In the [Tern](https://docs.stencil.so/tern) terminal, Bloodlet draws native tables, cards and buttons instead

@@ -335,6 +335,7 @@ pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { Processes, std.s
     let buf: [u8; 4096] = [0; 4096]
     let next = host.now()
     let first = true
+    let reporter = Reporter {}
     while open {
         let now = host.now()
         if now >= next {
@@ -347,6 +348,7 @@ pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { Processes, std.s
                 if body.len() > 0 { if !host.write(frame_bytes(body, n.frame).view_of()) { break } }
             }
             if a.take_bell() && !o.silent { if !host.write("\x07") { break } }
+            if !a.more { let report = reporter.next(a.engine); if report.len() > 0 && !host.write(report) { break } }
         }
         let got = host.read(next, mut buf)
         if got < 0 { break }
@@ -358,6 +360,7 @@ pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { Processes, std.s
         w.keys.clear()
         next = 0
     }
+    host.write(REPORT_END)
     host.write(TSP_CLOSE)
     .Some(terminal.Host.close(move host).to_u8())
 }
