@@ -23,7 +23,7 @@ curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 
 For Linux (x64 and arm64) and macOS 15 or later. [The script](site/public/install.sh) downloads one file from the
 [latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
-`~/.local/bin`. It is not on npm yet. The macOS binaries are cross-compiled and have not been tried on a Mac.
+`~/.local/bin`. It is not on npm yet.
 
 ```sh
 bloodlet --demo      # 15 seconds of a simulated runaway loop; reads none of your logs
