@@ -156,6 +156,7 @@ jobs:
           bloodlet --no-such-option 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'the exit status was lost' }
           "$want, from all three shells"
+          exit 0 # not the status of the command that was meant to fail
 
   github:
     needs: try
