@@ -1,9 +1,17 @@
 /// OpenCode: one SQLite database for everything, opened read-only and closed again on every
 /// look, so OpenCode never waits for us. Sessions hold messages (a turn and its tokens), which
-/// hold parts (tool calls among them).
+/// hold parts (tool calls among them). OpenCode 2 keeps the same things in tables of other names, and
+/// leaves the old ones, no longer written to, in a database it has taken over.
 namespace bloodlet
 
-priv struct OcSession { root: str, project: str, lane: u64 }
+priv struct OcSession {
+    root: str
+    project: str
+    lane: u64
+    /// A fork starts as a copy of another session's messages, which that one already paid for: these
+    /// are from before this time.
+    since: i64
+}
 
 pub struct OpenCode {
     path: str
@@ -11,6 +19,8 @@ pub struct OpenCode {
     stamp: u64 = 0
     looked_ms: i64 = 0
     started: bool = false
+    /// The database is OpenCode 2's.
+    v2: bool = false
     /// How far back sessions have been read.
     reached_ms: i64 = 0
     message_row: i64 = 0
@@ -106,12 +116,25 @@ priv fn newest_row(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.
 /// Messages read at a time. A long session's data, all at once, would fill the memory.
 priv const OC_BATCH: u64 = 32
 
+/// The names of the tables, and which of their rows matter.
+priv struct OcTables { session: str, message: str, part: str, turns: str, calls: str }
+
+priv fn oc_tables(v2: bool) -> OcTables {
+    if v2 { OcTables { session: "session_v2", message: "session_message", part: "session_part", turns: "and type in ('assistant', 'compaction')", calls: "and type = 'tool'" } }
+    else { OcTables { session: "session", message: "message", part: "part", turns: "", calls: "" } }
+}
+
 priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let message_top = newest_row(mut db, "message")?
-    let part_top = newest_row(mut db, "part")?
+    let v2 = db.query("select name from sqlite_master where type = 'table' and name = 'session_v2'")?.len() > 0
+    if v2 != o.v2 { o.v2 = v2; o.started = false; o.sessions.clear(); o.open_messages.clear(); o.open_parts.clear() }
+    let t = oc_tables(v2)
+    // What names a part: OpenCode 2 has only its message and place, so there it is the message.
+    let part_id = if v2 { "message_id" } else { "id" }
+    let message_top = newest_row(mut db, t.message)?
+    let part_top = newest_row(mut db, t.part)?
     if !o.started || since_ms < o.reached_ms - 3_600_000 {
         o.reached_ms = since_ms
-        let live = db.query_params("select id from session where time_updated > ? order by time_updated", [bsqlite.OwnedVal.Int(since_ms)])?
+        let live = db.query_params("select id from ${t.session} where time_updated > ? order by time_updated", [bsqlite.OwnedVal.Int(since_ms)])?
         for i in 0..live.len() { oc_load(mut o, mut db, cell_str(live, i, 0), message_top, part_top, mut sink)? }
         if !o.started {
             o.message_row = message_top
@@ -123,12 +146,12 @@ priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut si
     // Unfinished calls first, then new ones, then messages: a turn's tokens come after its calls.
     let parts = std.mem.replace(mut o.open_parts, [])
     for id in parts {
-        let r = db.query_params("select id, session_id, data from part where id = ?", [bsqlite.OwnedVal.text(id)])?
-        if r.len() > 0 { oc_part(mut o, cell_str(r, 0, 1), id, cell_str(r, 0, 2), mut sink) }
+        let r = db.query_params("select session_id, data from ${t.part} where $part_id = ? ${t.calls}", [bsqlite.OwnedVal.text(id)])?
+        for i in 0..r.len() { oc_part(mut o, cell_str(r, i, 0), id, cell_str(r, i, 1), mut sink) }
     }
     let part_from = o.part_row
     if part_top > part_from {
-        let r = db.query_params("select id, session_id, data from part where rowid > ? order by rowid", [bsqlite.OwnedVal.Int(part_from)])?
+        let r = db.query_params("select $part_id, session_id, data from ${t.part} where rowid > ? ${t.calls} order by rowid", [bsqlite.OwnedVal.Int(part_from)])?
         for i in 0..r.len() {
             let session = cell_str(r, i, 1)
             // A session from before our window has come back to life: read all of it.
@@ -139,11 +162,11 @@ priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut si
     }
     let messages = std.mem.replace(mut o.open_messages, [])
     for id in messages {
-        let r = db.query_params("select id, session_id, data from message where id = ?", [bsqlite.OwnedVal.text(id)])?
+        let r = db.query_params("select id, session_id, data from ${t.message} where id = ? ${t.turns}", [bsqlite.OwnedVal.text(id)])?
         if r.len() > 0 { oc_message(mut o, cell_str(r, 0, 1), id, cell_str(r, 0, 2), mut sink) }
     }
     if message_top > o.message_row {
-        let r = db.query_params("select id, session_id, data from message where rowid > ? order by rowid", [bsqlite.OwnedVal.Int(o.message_row)])?
+        let r = db.query_params("select id, session_id, data from ${t.message} where rowid > ? ${t.turns} order by rowid", [bsqlite.OwnedVal.Int(o.message_row)])?
         for i in 0..r.len() {
             let session = cell_str(r, i, 1)
             if !o.sessions.contains_str(session) { oc_load(mut o, mut db, session, message_top, part_top, mut sink)?; continue }
@@ -156,11 +179,13 @@ priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut si
 /// Reads one session from its start, through the session indexes.
 priv fn oc_load(mut o: OpenCode, mut db: bsqlite.Database, id: str, message_top: i64, part_top: i64, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
     if o.sessions.contains_str(id) { return }
+    let t = oc_tables(o.v2)
+    let since: i64 = 0
     let root = id.clone()
     let project = ""
     // Subagents are sessions of their own; count them under the one the user started.
     for depth in 0..8 {
-        let r = db.query_params("select parent_id, directory from session where id = ?", [bsqlite.OwnedVal.text(root)])?
+        let r = db.query_params("select parent_id, directory from ${t.session} where id = ?", [bsqlite.OwnedVal.text(root)])?
         if r.len() == 0 { break }
         if depth == 0 { project = basename(cell_str(r, 0, 1)) }
         let parent = cell_str(r, 0, 0)
@@ -168,8 +193,12 @@ priv fn oc_load(mut o: OpenCode, mut db: bsqlite.Database, id: str, message_top:
         root = move parent
     }
     let lane: u64 = if root == id { 0 } else { hash_bytes(id) }
-    o.sessions.insert(id.clone(), OcSession { root: move root, project: move project, lane })
-    let messages = db.query_params("select id, rowid from message where session_id = ? order by time_created, id", [bsqlite.OwnedVal.text(id)])?
+    if o.v2 {
+        let r = db.query_params("select time_created from ${t.session} where id = ? and fork_session_id is not null", [bsqlite.OwnedVal.text(id)])?
+        if r.len() > 0 { since = cell_i64(r, 0, 0) }
+    }
+    o.sessions.insert(id.clone(), OcSession { root: move root, project: move project, lane, since })
+    let messages = db.query_params("select id, rowid from ${t.message} where session_id = ? and time_created >= $since ${t.turns} order by time_created, id", [bsqlite.OwnedVal.text(id)])?
     let from: u64 = 0
     while from < messages.len() {
         let to = std.num.min(from + OC_BATCH, messages.len())
@@ -189,9 +218,12 @@ priv fn oc_batch(mut o: OpenCode, mut db: bsqlite.Database, session: str, list: 
         if id < lo { lo = id.clone() }
         if id > hi { hi = id.clone() }
     }
+    let t = oc_tables(o.v2)
+    let part_id = if o.v2 { "message_id" } else { "id" }
+    let place = if o.v2 { "ordinal" } else { "id" }
     let range = [bsqlite.OwnedVal.text(lo), bsqlite.OwnedVal.text(hi)]
-    let messages = db.query_params("select id, data from message where id between ? and ?", range)?
-    let parts = db.query_params("select message_id, rowid, id, data from part where message_id between ? and ? order by message_id, id", range)?
+    let messages = db.query_params("select id, data from ${t.message} where id between ? and ? ${t.turns}", range)?
+    let parts = db.query_params("select message_id, rowid, $part_id, data from ${t.part} where message_id between ? and ? ${t.calls} order by message_id, $place", range)?
     let data: Map<str, u64> = Map.new()
     for i in 0..messages.len() { data.insert(cell_str(messages, i, 0), i) }
     let of: Map<str, Vec<u64>> = Map.new()
@@ -205,6 +237,7 @@ priv fn oc_batch(mut o: OpenCode, mut db: bsqlite.Database, session: str, list: 
 }
 
 priv fn keep_open(mut list: Vec<str>, id: str) {
+    if list.any({ i => i == id }) { return }
     if list.len() >= OPEN_MAX { let k: u64 = 0; list.retain { _ => k += 1; k > 1 } }
     list.push(id.clone())
 }
@@ -216,17 +249,30 @@ priv fn oc_event(o: OpenCode, session: str, kind: EventKind) -> AgentEvent {
 }
 
 priv fn oc_message(mut o: OpenCode, session: str, id: str, data: str, mut sink: Sink) {
+    if o.v2 { oc_inner_calls(mut o, session, id, data, mut sink) }
     let finished = try { oc_turn(mut o, session, id, std.json.Cursor.new(data), mut sink)? } catch { std.json.Bad { .. } => true }
     if !finished { keep_open(mut o.open_messages, id) }
 }
 
+/// Messages that OpenCode 2 took over from an older version hold their parts themselves.
+priv fn oc_inner_calls(mut o: OpenCode, session: str, id: str, b: [u8], mut sink: Sink) {
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if !f.is(b, "content") || b[f.from] != '[' { continue }
+        let each = Walk.new(b, f.from)
+        while each.next(b) is .Some(part) {
+            if b[part.from] == '{' { let _ = try { oc_call(mut o, session, id, part.value(b), mut sink)? } catch { std.json.Bad { .. } => true } }
+        }
+    }
+}
+
 /// Reports a message's tokens. Answers whether the message is complete.
 priv fn oc_turn(mut o: OpenCode, session: str, id: str, m: std.json.Cursor, mut sink: Sink) -> bool fails { std.json.Bad } {
-    if m.str_or("role", "")? != "assistant" { return true }
+    if !o.v2 && m.str_or("role", "")? != "assistant" { return true }
     let created: i64 = 0
     let completed: i64 = 0
     if m.opt_field("time")? is .Some(t) { created = t.i64_or("created", 0)?; completed = t.i64_or("completed", 0)? }
-    let done = completed > 0 || m.opt_str_raw("finish")? is .Some(_) || m.opt_field("error")? is .Some(_)
+    let done = completed > 0 || m.opt_str_raw("finish")? is .Some(_) || m.opt_field("error")? is .Some(_) || m.str_or("status", "running")? != "running"
     let .Some(k) = m.opt_field("tokens")? else { return done }
     let now = Billed { file: 0, input: k.u64_or("input", 0)?, output: k.u64_or("output", 0)? + k.u64_or("reasoning", 0)?, cache_read: 0, cache_write: 0, cache_write_1h: 0 }
     if k.opt_field("cache")? is .Some(c) { now = Billed { cache_read: c.u64_or("read", 0)?, cache_write: c.u64_or("write", 0)?, ..now } }
@@ -243,6 +289,7 @@ priv fn oc_turn(mut o: OpenCode, session: str, id: str, m: std.json.Cursor, mut 
     e.timestamp_ms = if completed > 0 { completed } else { created }
     e.model = m.str_or("modelID", "")?
     e.provider = m.str_or("providerID", "")?
+    if o.v2 { if m.opt_field("model")? is .Some(of) { e.model = of.str_or("id", "")?; e.provider = of.str_or("providerID", "")? } }
     if e.lane != 0 { e.lane_name = m.str_or("agent", m.str_or("mode", "")?)? }
     e.tokens_in = now.input.saturating_sub(old.input)
     e.tokens_out = now.output.saturating_sub(old.output)
@@ -267,18 +314,26 @@ priv fn oc_part(mut o: OpenCode, session: str, id: str, data: str, mut sink: Sin
 priv fn oc_call(mut o: OpenCode, session: str, id: str, b: [u8], mut sink: Sink) -> bool fails { std.json.Bad } {
     let kind = ""
     let tool = "tool"
+    let call = ""
+    let start: i64 = 0
+    let end: i64 = 0
     let state: Option<Member> = .None
     let w = Walk.new(b, 0)
     while w.next(b) is .Some(f) {
         if f.is(b, "type") { kind = f.str(b) }
         else if f.is(b, "tool") { tool = f.str(b) }
         else if f.is(b, "state") { state = .Some(f) }
+        else if o.v2 && f.is(b, "name") { tool = f.str(b) }
+        else if o.v2 && f.is(b, "id") { call = f.str(b) }
+        else if o.v2 && f.is(b, "time") {
+            let t = std.json.Cursor.new(f.value(b))
+            start = t.i64_or("ran", t.i64_or("created", 0)?)?
+            end = t.i64_or("completed", start)?
+        }
     }
     if kind != "tool" { return true }
     let .Some(s) = state else { return true }
     let status = ""
-    let start: i64 = 0
-    let end: i64 = 0
     let failed = false
     let input: Option<Member> = .None
     let output: Option<Member> = .None
@@ -287,8 +342,11 @@ priv fn oc_call(mut o: OpenCode, session: str, id: str, b: [u8], mut sink: Sink)
     while each.next(b) is .Some(f) {
         if f.is(b, "status") { status = f.str(b) }
         else if f.is(b, "input") { input = .Some(f) }
-        else if f.is(b, "output") { output = .Some(f) }
-        else if f.is(b, "error") { error = .Some(f) }
+        else if f.is(b, "output") || f.is(b, "content") { output = .Some(f) }
+        else if f.is(b, "error") {
+            error = .Some(f)
+            if b[f.from] == '{' { let m = Walk.new(b, f.from); while m.next(b) is .Some(x) { if x.is(b, "message") { error = .Some(x) } } }
+        }
         else if f.is(b, "time") {
             let t = std.json.Cursor.new(f.value(b))
             start = t.i64_or("start", 0)?
@@ -300,8 +358,8 @@ priv fn oc_call(mut o: OpenCode, session: str, id: str, b: [u8], mut sink: Sink)
             while m.next(b) is .Some(x) { if x.is(b, "exit") { failed = b[x.from] == '-' || x.count(b) != 0 } }
         }
     }
-    if status == "pending" { return false }
-    let key = hash_bytes(id)
+    if status == "pending" || status == "streaming" { return false }
+    let key = if o.v2 { hash_two(hash_bytes(id), hash_bytes(call)) } else { hash_bytes(id) }
     if !o.begun.contains(key) {
         o.begun.insert(key)
         let e = oc_event(o, session, .Call)

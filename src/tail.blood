@@ -17,6 +17,8 @@ pub struct Places {
     opencode_auth: Vec<str> = []
     /// An ANTHROPIC_API_KEY is set where we run.
     claude_key: bool = false
+    /// Some of these are another system's, whose processes can't be seen from here.
+    elsewhere: bool = false
 }
 
 /// The user's own directory; Windows has another name for it.
@@ -56,6 +58,7 @@ pub fn find_places(wsl: bool) -> Places needs { std.sys.Env, std.sys.Fs } {
     // A workspace may keep its own.
     if std.sys.Env.var("PWD") is .Some(d) { if d.len() > 0 { p.antigravity.push("$d/.antigravity") } }
     if wsl {
+        p.elsewhere = true
         let users = try { std.sys.Fs.list("/mnt/c/Users")? } catch { std.sys.IoError { .. } => [] }
         for u in users { if u.kind is .Dir && u.name != "Public" && !u.name.starts_with("Default") { add_home(mut p, "/mnt/c/Users/${u.name}") } }
     }
@@ -86,6 +89,10 @@ pub struct Collector {
     next_scan_ms: i64 = 0
     next_state_ms: i64 = 0
     next_open_ms: i64 = 0
+    /// Which process shows which session.
+    held: Vec<Hold> = []
+    /// Processes that are no agents.
+    others: Set<u64> = Set.new()
     /// The last round left something unread.
     unsure: bool = true
     /// Which version of each settings file was last read, by path.
@@ -275,7 +282,7 @@ priv fn check_sizes(mut c: Collector, now_ms: i64) needs { std.sys.Fs } {
 
 /// One round of work, no longer than `budget_ns` give or take a slice. What it found is applied
 /// to `e`. Answers whether more is waiting.
-pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Processes } {
     let until = std.sys.Clock.now() + budget_ns
     if now_ms >= c.next_scan_ms { c.scan(now_ms) }
     check_sizes(mut c, now_ms)
@@ -297,8 +304,20 @@ pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u
     // After the last read too, so that nothing just found is listed before it is known to be closed.
     if now_ms >= c.next_open_ms || (done && c.unsure) {
         if open_sessions(.Claude, c.places.claude) is .Some(ids) { e.mark_open(.Claude, ids) }
-        if open_sessions(.Codex, c.places.codex) is .Some(ids) { e.mark_open(.Codex, ids) }
-        c.next_open_ms = now_ms + OPEN_EVERY_MS
+        let t0 = std.sys.Clock.now()
+        let running: Option<Vec<AgentProcess>> = if c.places.elsewhere || !e.sessions.any({ s => s.agent != .Claude }) { .None } else { Processes.agents(now_ms, mut c.others) }
+        let took_ms = ((std.sys.Clock.now() - t0) / 1_000_000).to_i64()
+        let served = false
+        if running is .Some(all) { served = all.any({ p => p.agent == .Codex && p.background }) }
+        if served { if running is .Some(all) { e.match_processes(mut c.held, .Codex, all) } }
+        else if open_sessions(.Codex, c.places.codex) is .Some(ids) {
+            // With no Codex running, a mark that is still there was left by a crash.
+            if running is .Some(all) { if !all.any({ p => p.agent == .Codex }) { ids.clear() } }
+            e.mark_open(.Codex, ids)
+        }
+        if running is .Some(all) { for a in [Agent.OpenCode, Agent.Antigravity] { e.match_processes(mut c.held, a, all) } }
+        // A machine with very many processes is asked a little less often.
+        c.next_open_ms = now_ms + std.num.clamp(took_ms * 100, OPEN_EVERY_MS, 3 * OPEN_EVERY_MS)
     }
     c.unsure = !done
     !done

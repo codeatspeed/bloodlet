@@ -326,7 +326,7 @@ priv fn on_bytes(mut a: App, keys: [u8]) -> bool {
 priv const TSP_FRAME_NS: u64 = 250_000_000
 
 /// Runs the native view if the terminal speaks TSP. `None`: it doesn't, and is as it was.
-pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { Processes, std.sys.Fs, std.sys.Clock, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = tui.open_host(raw_config())
     if !probe(mut host) { let _ = terminal.Host.close(move host); return .None }
     let open = host.write(TSP_OPEN)

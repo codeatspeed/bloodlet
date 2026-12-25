@@ -1,6 +1,7 @@
 /// Which sessions are still open. Claude Code and Codex keep a small file for each session that is,
-/// and remove it when the session ends. OpenCode and Antigravity leave no such trace, so theirs are
-/// never called closed.
+/// and remove it when the session ends. OpenCode and Antigravity leave no such trace, and Codex's is
+/// worth nothing while it keeps a server in the background, which holds on to it. Those sessions are
+/// matched with the processes that run in their folders.
 namespace bloodlet
 
 /// Far more than one of these files weighs.
@@ -65,6 +66,72 @@ pub fn Engine.mark_open(mut e: Engine, agent: Agent, ids: Vec<str>) {
         let was = s.closed
         if open { s.seen_open = true; s.closed = false }
         else if s.seen_open || e.now_ms - s.last_ms >= ACTIVE_MS { s.closed = true }
+        if s.closed != was { e.version += 1 }
+    }
+}
+
+/// A process, and the session it seems to show.
+pub struct Hold { agent: Agent, pid: u64, session: u64 }
+
+/// Whether a process may be showing a session. What isn't known fits anything.
+priv fn may_show(p: AgentProcess, s: Session) -> bool {
+    if p.wide || p.background || p.agent != s.agent { return false }
+    if p.session.len() > 0 && p.session == s.id { return true }
+    if p.folder.len() > 0 && s.project.len() > 0 && p.folder != s.project { return false }
+    // A session last heard of before the process began is an earlier one's, unless it was asked for.
+    (p.resumes && p.session.len() == 0) || p.started_ms <= s.last_ms
+}
+
+/// Matches the agent's processes with its sessions. A session is closed once its process has ended.
+/// One that no process shows is closed when it is quiet too: it may be another window's, or be going
+/// on in the background.
+pub fn Engine.match_processes(mut e: Engine, mut held: Vec<Hold>, agent: Agent, processes: Vec<AgentProcess>) {
+    let now = e.now_ms
+    let ended: Vec<u64> = []
+    for h in held { if h.agent == agent && !processes.any({ p => p.pid == h.pid }) { ended.push(h.session) } }
+    held.retain { h => h.agent != agent || processes.any({ p => p.pid == h.pid }) }
+    // The latest first: what someone looks at is most likely what they used last.
+    let order: Vec<u64> = []
+    for i in 0..e.sessions.len() { if e.sessions[i].agent == agent { order.push(i) } }
+    order.sort_by_key { i => -e.sessions[i].last_ms }
+    for i in order {
+        let s = e.sessions[i]
+        if held.any({ h => h.agent == agent && h.session == s.key }) { continue }
+        // Of the processes free to show it, one that asked for it, or else the last that began before it.
+        let best: Option<u64> = .None
+        let rank: i64 = 0
+        for k in 0..processes.len() {
+            let p = processes[k]
+            if !may_show(p, s) { continue }
+            let shown = held.find({ h => h.agent == agent && h.pid == p.pid })
+            if shown is .Some(h) {
+                // It has gone on to this session if the one it showed has long been quiet.
+                let old = e.sessions.find({ o => o.key == h.session })
+                if old is .Some(o) { if o.last_ms >= s.last_ms || now - o.last_ms < ACTIVE_MS { continue } }
+            }
+            let r = if p.session.len() > 0 && p.session == s.id { std.i64.MAX } else if p.started_ms <= s.first_ms { p.started_ms } else { 1 }
+            if best is .None || r > rank { best = .Some(k); rank = r }
+        }
+        if best is .Some(k) {
+            let pid = processes[k].pid
+            held.retain { h => h.agent != agent || h.pid != pid }
+            held.push(Hold { agent, pid, session: s.key })
+        }
+    }
+    let wide = processes.any({ p => p.agent == agent && p.wide })
+    for s in mut e.sessions {
+        if s.agent != agent { continue }
+        let was = s.closed
+        if held.any({ h => h.agent == agent && h.session == s.key }) { s.seen_open = true; s.closed = false }
+        else {
+            // It went on after its window had closed, in the background.
+            if s.closed && s.last_ms > s.closed_ms { s.closed = false; s.seen_open = false }
+            let possible = processes.any({ p => may_show(p, s) })
+            if ended.any({ k => k == s.key }) || (s.seen_open && !possible) { s.closed = true }
+            else if possible { s.seen_open = true }
+            if !wide && now - s.last_ms >= ACTIVE_MS { s.closed = true }
+        }
+        if s.closed && !was { s.closed_ms = now }
         if s.closed != was { e.version += 1 }
     }
 }

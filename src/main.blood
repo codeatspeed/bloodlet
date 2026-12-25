@@ -138,7 +138,7 @@ fn run_demo_json(o: Options) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 /// Prints snapshots until the reader goes away; one, after everything is read, for `once`.
-fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn run_json(o: Options) -> u8 needs { Processes, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let e = Engine.new(load_pricing(), wall_ms())
     let c = Collector.new(find_places(o.wsl), DAY_MS)
     let out = std.bytes.Bytes.with_capacity(65_536)
@@ -158,7 +158,7 @@ fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, st
     }
 }
 
-fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
+fn run(o: Options) -> u8 needs { Processes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
     if o.json || o.once { return if o.demo { run_demo_json(o) } else { run_json(o) } }
     let now = wall_ms()
     let a = if o.demo { App.new(o, Pricing.new(), Feed.demo(now), now) } else { App.new(o, load_pricing(), Feed.live(Collector.new(find_places(o.wsl), DAY_MS)), now) }
@@ -173,7 +173,7 @@ pub fn main() -> u8 {
         if args.any({ a => a == "--help" || a == "-h" }) { return print_out(HELP) }
         if args.any({ a => a == "--version" || a == "-V" }) { return print_out("$VERSION\n") }
         match parse_options(args) {
-            .Ok(o) => if o.update { update_prices(o) } else { provide { ReadOnlyFs } { run(o) } }
+            .Ok(o) => if o.update { update_prices(o) } else { provide { ReadOnlyFs, SystemCalls, SystemProcesses } { run(o) } }
             .Err(why) => { std.sys.Stdio.eprintln("bloodlet: $why"); 2 }
         }
     }

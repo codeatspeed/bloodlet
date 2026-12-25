@@ -69,6 +69,7 @@ pub struct Session {
     /// The agent has said that this session is open, and since then that it is not.
     seen_open: bool = false
     closed: bool = false
+    closed_ms: i64 = 0
 }
 
 /// An alert that has been raised, kept after it clears.

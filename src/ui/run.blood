@@ -32,7 +32,7 @@ pub fn App.new(o: Options, move pricing: Pricing, move feed: Feed, now_ms: i64) 
 }
 
 /// Brings the engine up to `now_ms`, working for about `budget_ns`.
-pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { Processes, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if a.feed.demo is .Some(d) {
         let into = now_ms - d.base_ms - a.feed.demo_ms
         if into >= DEMO_MS {
@@ -167,7 +167,7 @@ priv fn draw(mut rt: tui.Runtime<u8>, mut a: App, now_ns: u64) {
 }
 
 /// Runs the dashboard in cells until the user quits. The exit status is the answer.
-pub fn run_tui(o: Options, move a: App) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_tui(o: Options, move a: App) -> u8 needs { Processes, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: "bloodlet" }
     let host = tui.open_host(cfg)
     if !host.is_tty() {

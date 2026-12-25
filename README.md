@@ -66,8 +66,8 @@ bloodlet --once | jq '.totals.billed_today_usd'
 |---|---|---|---|
 | Claude Code | yes | Pro, Max 5x and 20x, Team, Enterprise | yes |
 | Codex CLI | yes | Plus and the Pro sizes | yes |
-| OpenCode | yes | that it is a subscription, not which | no, it says `idle` |
-| Antigravity | yes | no | no, it says `idle` |
+| OpenCode | yes | that it is a subscription, not which | yes |
+| Antigravity | yes | no | yes |
 
 ## Keys
 
@@ -143,7 +143,7 @@ The script ([sh](site/public/install.sh), [PowerShell](site/public/install.ps1))
 |---|---|
 | `src/adapters/` | one file per agent, turning its logs into one kind of event |
 | `src/tail.blood` | finds the logs and follows them |
-| `src/open.blood` | tells a closed session from a quiet one |
+| `src/open.blood`, `src/processes.blood` | tell a closed session from a quiet one |
 | `src/engine.blood`, `src/detector.blood` | sessions, spend over time, and the three alerts |
 | `src/readonly.blood` | the layer that refuses every write |
 | `src/account.blood`, `src/quota.blood` | who pays for each agent, and how much of a plan is used |

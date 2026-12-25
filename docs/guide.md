@@ -48,9 +48,16 @@ next to your agents, in a terminal of its own.
 It shows sessions touched in the last 24 hours. A session's status is `running` while it is busy and `idle`
 after two quiet minutes, until an alert replaces it.
 
-Close a Claude Code or Codex session and it leaves the list about a second later. `c` brings closed ones back, and
-what they spent stays in the meters. OpenCode and Antigravity don't note which sessions are open, so theirs stay
-in the list as `idle` until the day is over.
+Close a session and it leaves the list about a second later. `c` brings closed ones back, and what they spent stays
+in the meters. Claude Code notes which sessions are open. For the others Bloodlet matches sessions with
+the `opencode`, `codex` and `agy` processes in the same folder. That leaves some cases it can't tell:
+
+- An old session you reopen from inside one of these shows up again with its next message.
+- After you switch to another session in the same window, the previous one leaves when it has been quiet for two minutes.
+- While a desktop app or a server you started yourself (`opencode serve`) runs, or an editor with Codex in it, any session may be open in it, so quiet
+  ones stay and say `idle`.
+- Windows doesn't say which folder a program runs in. With several windows open, the sessions used last count as open.
+- With `--wsl-win`, OpenCode and Antigravity sessions stay listed: programs on the Windows side can't be seen from WSL.
 
 ## The meters
 

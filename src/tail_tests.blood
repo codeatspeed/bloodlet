@@ -2,6 +2,9 @@ namespace bloodlet
 
 priv const NOW: i64 = 1_798_124_460_000
 
+/// A machine on which nothing runs, or that won't say.
+priv layer NoProcesses: Processes { fn agents(_now_ms: i64, mut _others: Set<u64>) -> Option<Vec<AgentProcess>> { .Some([]) } }
+
 priv fn sql(mut db: bsqlite.Database, text: str) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = db.exec(text)?; }
 
 priv fn oc_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -161,7 +164,7 @@ test "read-only: every way to change a file is refused" {
 priv fn claude_reply(n: u64) -> str { "{\"message\":{\"model\":\"claude-opus-5-6\",\"id\":\"m$n\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}},\"type\":\"assistant\",\"timestamp\":\"2026-12-24T15:00:00.000Z\",\"cwd\":\"/x/shop\",\"sessionId\":\"s1\"}\n" }
 
 test "logs are followed by byte offset, and half a line waits for its other half" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoProcesses } {
         let dir = std.r#test.TempDir.with_prefix("bloodlet-tail")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let project = dir.join("claude/-x-shop")?
@@ -190,7 +193,7 @@ test "logs are followed by byte offset, and half a line waits for its other half
 }
 
 test "logs older than the window are left alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoProcesses } {
         let dir = std.r#test.TempDir.with_prefix("bloodlet-old")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all(dir.join("claude/p")?)?
@@ -257,7 +260,7 @@ test "the command line" {
 }
 
 test "the collector finds who is here and how each pays, and never lets a key out" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoProcesses } {
         let dir = std.r#test.TempDir.with_prefix("bloodlet-who")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all(dir.join("claude")?)?
@@ -296,8 +299,10 @@ test "the collector finds who is here and how each pays, and never lets a key ou
 priv fn mark(id: str) -> str { "{\"pid\":7,\"sessionId\":\"$id\",\"procStart\":\"5\",\"pidDomain\":\"linux:elsewhere:pid:[1]\"}" }
 priv fn one_turn(id: str) -> str { "{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T15:00:50.000Z\",\"sessionId\":\"$id\",\"cwd\":\"/w/shop\",\"message\":{\"id\":\"m$id\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":10}}}\n" }
 
+priv layer CodexRuns: Processes { fn agents(_now_ms: i64, mut _others: Set<u64>) -> Option<Vec<AgentProcess>> { .Some([AgentProcess { agent: .Codex, pid: 5 }]) } }
+
 test "a session leaves the list when its agent closes it, and comes back when asked for" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, CodexRuns } {
         let dir = std.r#test.TempDir.with_prefix("bloodlet-open")?
         defer std.r#test.TempDir.close_quiet(move dir)
         for d in ["claude/projects/-w-shop", "claude/sessions", "codex/sessions", "codex/thread-writer-locks"] { std.sys.Fs.make_dir_all(dir.join(d)?)? }
@@ -322,6 +327,18 @@ test "a session leaves the list when its agent closes it, and comes back when as
         c.pump(mut e, NOW + 601_000, 1_000_000_000)
         assert e.visible(.Burn, "", false).len() == 0 && e.visible(.Burn, "", true).len() == 3 && e.closed() == 3
         assert e.sessions[0].status_label(e.now_ms) == "closed" && e.totals(0).active == 0
+        // Codex marks one again, and dies: the mark stays, but nothing holds it.
+        std.sys.write_text(dir.join("codex/thread-writer-locks/c1.lock")?, "")?
+        c.pump(mut e, NOW + 601_500, 1_000_000_000)
+        assert e.closed() == 3
+        c.next_open_ms = 0
+        c.pump(mut e, NOW + 601_600, 1_000_000_000)
+        assert e.closed() == 2
+        c.next_open_ms = 0
+        provide { NoProcesses } { c.pump(mut e, NOW + 601_700, 1_000_000_000) }
+        assert e.closed() == 3
+        std.sys.Fs.remove(dir.join("codex/thread-writer-locks/c1.lock")?)?
+        c.next_open_ms = 0
         // One is resumed.
         std.sys.write_text(dir.join("claude/sessions/8.json")?, mark("s2"))?
         c.pump(mut e, NOW + 602_000, 1_000_000_000)
@@ -342,5 +359,170 @@ test "a mark whose process is gone, or is another by now, is left over; one from
         assert is_left_over(Mark { session: "s", pid: 1, started: "wrong", domain: here.clone() })
         assert !is_left_over(Mark { session: "s", pid: 99_999_999, started: "5", domain: "linux:elsewhere:pid:[1]" })
         assert !is_left_over(Mark { session: "s", pid: 99_999_999, started: "5", domain: "win32:" })
+    }
+}
+
+priv fn heard(mut e: Engine, agent: Agent, id: str, folder: str, at_ms: i64) {
+    let k = Sink {}
+    k.events.push(AgentEvent { kind: .Turn, session_id: id.clone(), agent, project: folder.clone(), model: "m", timestamp_ms: at_ms, tokens_in: 1, tokens_out: 1 })
+    e.take(mut k)
+}
+priv fn window(pid: u64, folder: str, started_ms: i64) -> AgentProcess { AgentProcess { agent: .OpenCode, pid, folder: folder.clone(), started_ms } }
+priv fn shown(e: Engine) -> str {
+    let ids: Vec<str> = []
+    for s in e.sessions { if !s.closed { ids.push(s.id.clone()) } }
+    ids.sort()
+    let out = ""
+    for i in ids { out.push(if out.len() > 0 { " " } else { "" }); out.push(i) }
+    out
+}
+
+test "sessions without marks: each closes with the process in its folder, and only with that one" {
+    let e = Engine.new(Pricing.new(), NOW)
+    let held: Vec<Hold> = []
+    e.advance(NOW)
+    // Two windows in one folder, one in another, and a session from before any of them.
+    heard(mut e, .OpenCode, "old", "web", NOW - 3_600_000)
+    heard(mut e, .OpenCode, "a", "web", NOW - 900_000)
+    heard(mut e, .OpenCode, "b", "web", NOW - 500_000)
+    heard(mut e, .OpenCode, "c", "api", NOW - 400_000)
+    let (pa, pb, pc) = (window(1, "web", NOW - 1_000_000), window(2, "web", NOW - 600_000), window(3, "api", NOW - 600_000))
+    e.match_processes(mut held, .OpenCode, [pa.clone(), pb.clone(), pc.clone()])
+    assert shown(e) == "a b c"
+    // One of the two in the same folder: the one that window was started for goes.
+    e.match_processes(mut held, .OpenCode, [pb.clone(), pc.clone()])
+    assert shown(e) == "b c"
+    // It works on while its window is gone, as OpenCode 2 does in the background; then falls quiet.
+    e.match_processes(mut held, .OpenCode, [pc.clone()])
+    assert shown(e) == "c"
+    e.advance(NOW + 5_000)
+    heard(mut e, .OpenCode, "b", "web", NOW + 4_000)
+    e.match_processes(mut held, .OpenCode, [pc.clone()])
+    assert shown(e) == "b c"
+    e.match_processes(mut held, .OpenCode, [pc.clone()])
+    assert shown(e) == "b c"
+    e.advance(NOW + 5_000 + ACTIVE_MS)
+    e.match_processes(mut held, .OpenCode, [pc.clone()])
+    assert shown(e) == "c"
+    // A new session in the same window: the one before it goes once it is quiet.
+    heard(mut e, .OpenCode, "d", "api", NOW + ACTIVE_MS)
+    e.match_processes(mut held, .OpenCode, [pc.clone()])
+    assert shown(e) == "d"
+    e.match_processes(mut held, .OpenCode, [])
+    assert shown(e) == "" && e.closed() == 5
+    // An earlier one, asked for by name.
+    let back = AgentProcess { session: "a", resumes: true, ..window(9, "web", NOW + 5_000 + ACTIVE_MS) }
+    e.match_processes(mut held, .OpenCode, [back.clone()])
+    assert shown(e) == "a"
+}
+
+test "sessions without marks: one that has just been busy stays, and a server that may show any keeps the quiet ones" {
+    let e = Engine.new(Pricing.new(), NOW)
+    let held: Vec<Hold> = []
+    e.advance(NOW)
+    heard(mut e, .Antigravity, "far", "web", NOW - 10_000)
+    heard(mut e, .Antigravity, "quiet", "web", NOW - 600_000)
+    e.match_processes(mut held, .Antigravity, [AgentProcess { agent: .Antigravity, pid: 4, wide: true }])
+    assert shown(e) == "far quiet"
+    e.match_processes(mut held, .Antigravity, [])
+    assert shown(e) == "far"
+    // A system that doesn't say where a process runs: it shows what was used last.
+    heard(mut e, .Antigravity, "last", "api", NOW - 200_000)
+    e.advance(NOW + ACTIVE_MS)
+    e.match_processes(mut held, .Antigravity, [AgentProcess { agent: .Antigravity, pid: 5, started_ms: NOW - 700_000 }])
+    assert shown(e) == "far"
+}
+
+priv fn as_seen(name: str, line: str) -> str {
+    let .Some(p) = agent_process(name, split_command("x $line"), 1, "web", 0) else { return "-" }
+    "${p.agent.label()}${if p.background { " background" } else { "" }}${if p.wide { " wide" } else { "" }}${if p.resumes { " resumes" } else { "" }} ${p.session}".trim().clone()
+}
+
+test "a process is known by its name, and what it is for by its arguments" {
+    assert as_seen("opencode", "") == "opencode" && as_seen(".opencode", "run hello") == "opencode" && as_seen("opencode.exe", "-s ses_1") == "opencode resumes ses_1"
+    assert as_seen("opencode", "serve --service") == "opencode background" && as_seen("opencode", "serve --port 4096") == "opencode wide" && as_seen("OpenCode Helper", "") == "opencode wide"
+    assert as_seen("agy", "") == "antigravity" && as_seen("agy", "server run") == "antigravity background" && as_seen("agy", "--conversation=c1") == "antigravity resumes c1" && as_seen("antigravity", "") == "antigravity wide"
+    assert as_seen("codex", "app-server --listen unix:// --managed-daemon") == "codex background" && as_seen("codex", "app-server daemon pid-update-loop") == "codex background" && as_seen("codex", "app-server") == "codex wide"
+    assert as_seen("codex", "exec hi") == "codex" && as_seen("codex", "resume 01a2") == "codex resumes 01a2" && as_seen("codex", "resume --last") == "codex resumes" && as_seen("vim", "opencode") == "-"
+    let words = split_command("\"C:\\Program Files\\x.exe\"  run \"two words\" ")
+    assert words.len() == 2 && words[0] == "run" && words[1] == "two words"
+}
+
+test "Codex's marks are not believed while a server in the background holds them" {
+    provide { std.sys.Host, CodexServed } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-served")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for d in ["codex/sessions", "codex/thread-writer-locks"] { std.sys.Fs.make_dir_all(dir.join(d)?)? }
+        for id in ["c1", "c2"] {
+            let cwd = if id == "c1" { "/w/api" } else { "/w/web" }
+            std.sys.write_text(dir.join("codex/sessions/rollout-$id.jsonl")?, "{\"timestamp\":\"2026-12-24T14:00:50.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"$id\",\"cwd\":\"$cwd\"}}\n{\"timestamp\":\"2026-12-24T14:00:50.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":1},\"last_token_usage\":{\"input_tokens\":10,\"output_tokens\":1}}}}\n")?
+            std.sys.write_text(dir.join("codex/thread-writer-locks/$id.lock")?, "")?
+        }
+        let e = Engine.new(Pricing.new(), NOW)
+        let c = Collector.new(Places { codex: [dir.join("codex/sessions")?] }, DAY_MS)
+        c.pump(mut e, NOW, 1_000_000_000)
+        assert shown(e) == "c1"
+    }
+}
+
+/// A window in one folder, and the server.
+priv layer CodexServed: Processes {
+    fn agents(_now_ms: i64, mut _others: Set<u64>) -> Option<Vec<AgentProcess>> { .Some([AgentProcess { agent: .Codex, pid: 5, folder: "api" }, AgentProcess { agent: .Codex, pid: 6, background: true }]) }
+}
+
+test "this system can be asked for its processes" {
+    provide { std.sys.Host, ReadOnlyFs, SystemCalls, SystemProcesses } {
+        let others: Set<u64> = Set.new()
+        assert Processes.agents(NOW, mut others) is .Some(_)
+        // What isn't an agent is remembered, and looked at again now and then.
+        let n = others.len()
+        assert Processes.agents(NOW + 1_000, mut others) is .Some(_)
+        assert !(std.os.target() is .Linux) || (n > 0 && others.len() > 0)
+    }
+}
+
+test "OpenCode 2: turns, calls and subagents from its own tables; what a fork copied counts once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-oc2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("opencode.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        // The old tables stay behind, with what the new ones were made from.
+        oc_schema(mut db)?
+        sql(mut db, "insert into session values ('s1', null, '/home/me/web', $NOW)")?
+        add_message(mut db, "m0", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
+        sql(mut db, "create table session_v2 (id text primary key, parent_id text, fork_session_id text, directory text not null, time_created integer not null, time_updated integer not null)")?
+        sql(mut db, "create table session_message (id text primary key, session_id text not null, type text not null, seq integer not null, time_created integer not null, time_updated integer not null, data text not null)")?
+        sql(mut db, "create table session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text, time_created integer not null, time_updated integer not null, data text not null, primary key (message_id, ordinal))")?
+        let call = "{\"type\":\"tool\",\"id\":\"c1\",\"name\":\"shell\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"npm test\"},\"content\":[{\"type\":\"text\",\"text\":\"1 test failed\"}],\"metadata\":{\"exit\":3}},\"time\":{\"created\":1798124400100,\"ran\":1798124400200,\"completed\":1798124400300}}"
+        let turn = "\"time\":{\"created\":1798124400000,\"completed\":1798124402500},\"agent\":\"build\",\"model\":{\"id\":\"claude-opus-5-6\",\"providerID\":\"anthropic\"},\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":100,\"output\":20,\"reasoning\":5,\"cache\":{\"read\":800,\"write\":100}}}"
+        sql(mut db, "insert into session_v2 values ('s1', null, null, '/home/me/web', 1, $NOW), ('kid', 's1', null, '/home/me/web', 1, $NOW), ('fork', null, 's1', '/home/me/web', $NOW, $NOW)")?
+        // Taken over from the old table, with its call inside; then a new one, its call in a row of its own.
+        sql(mut db, "insert into session_message values ('m0', 's1', 'assistant', 1, 1798124400000, 1, '{\"content\":[$call],$turn'), ('u1', 's1', 'user', 2, 1798124400000, 1, '{\"text\":\"hi\"}'), ('m1', 's1', 'assistant', 3, 1798124400000, 1, '{\"content\":[],$turn'), ('k1', 'kid', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn'), ('f1', 'fork', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn')")?
+        sql(mut db, "insert into session_part values ('m1', 's1', 0, 'text', null, 1, 1, '{\"type\":\"text\",\"text\":\"x\"}'), ('m1', 's1', 1, 'tool', 'c1', 1, 1, '$call'), ('f1', 'fork', 1, 'tool', 'c1', 1, 1, '$call')")?
+        let o = OpenCode { path: path.clone() }
+        let sink = Sink {}
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW, mut sink) }
+        assert o.trouble == ""
+        let e = Engine.new(Pricing.new(), NOW)
+        e.take(mut sink)
+        assert e.sessions.len() == 1
+        let s = e.sessions[0]
+        assert s.id == "s1" && s.project == "web" && s.provider == "anthropic" && s.turns == 3 && s.lanes.len() == 2 && s.tokens_in == 300 && s.tokens_out == 75
+        assert s.feed.len() == 2 && s.feed[1].is_error && s.feed[1].target == "npm test"
+        // Under way: the call is reported when it starts, and its answer and the tokens when they come.
+        let going = call.replace("completed\",\"input", "running\",\"input").replace("c1", "c2")
+        sql(mut db, "insert into session_message values ('m2', 'fork', 'assistant', 5, $NOW, 1, '{\"content\":[],\"time\":{\"created\":$NOW},\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}')")?
+        sql(mut db, "insert into session_part values ('m2', 'fork', 0, 'tool', 'c2', 1, 1, '$going')")?
+        sink.events.clear()
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 600, mut sink) }
+        assert o.trouble == "" && sink.events.len() == 1 && sink.events[0].kind is .Call && sink.events[0].session_id == "fork" && sink.events[0].tool_name == "shell"
+        sink.events.clear()
+        let failed = going.replace("running", "error").replace("\"metadata\"", "\"error\":{\"type\":\"x\",\"message\":\"no match\"},\"metadata\"")
+        sql(mut db, "update session_part set data = '$failed' where message_id = 'm2'")?
+        sql(mut db, "update session_message set data = '{\"content\":[],$turn' where id = 'm2'")?
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 1200, mut sink) }
+        assert sink.events.len() == 2 && sink.events[0].kind is .Result && sink.events[0].is_error && sink.events[0].error_sig == "no match" && sink.events[1].kind is .Turn
     }
 }

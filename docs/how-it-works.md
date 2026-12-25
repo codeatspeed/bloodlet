@@ -17,14 +17,22 @@ At the start it lists the log files changed in the last 24 hours and reads them 
 goes. From then on it remembers how far it got in each file and reads only what was added. Half a line
 waits for its other half.
 
-OpenCode keeps a SQLite database instead. Bloodlet looks at the count of commits that SQLite keeps beside it, opens
+OpenCode keeps a SQLite database instead, with other tables since version 2; Bloodlet reads both kinds. Bloodlet looks at the count of commits that SQLite keeps beside it, opens
 the database read-only when that moves, reads the new rows and closes it again. The files' sizes and times alone are no proof: the
 log is reused without growing, and a time can lag while a file is open.
 
 Claude Code and Codex also keep a small file for each open session and remove it at the end: `~/.claude/sessions` and
 `~/.codex/thread-writer-locks`. Bloodlet looks there once a second to tell a closed session from a quiet one. It
 reads Claude Code's `.json` files, for the session's id and process, and only the names of Codex's files.
-On Linux it also checks that the process is still there, in case Claude Code crashed.
+On Linux it also checks that the process is still there, in case Claude Code crashed. A Codex file counts only while
+some Codex is running, since a crash leaves its file behind.
+
+OpenCode and Antigravity keep no such file, and newer versions of Codex have a background server that holds on to its
+files after you quit. For these Bloodlet asks the system which programs are running: through
+`/proc` on Linux, and through system calls on macOS and Windows. It takes the name, arguments, folder and start time of
+programs called `opencode`, `codex` or `agy`, and of no others more than the name. A process is matched with the last
+session used in its folder since it started. The background servers that OpenCode 2, Codex and Antigravity leave running
+after you quit are not counted. No process is started, signalled or attached to.
 
 ## Read-only, enforced
 

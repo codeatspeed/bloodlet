@@ -1,0 +1,280 @@
+/// Which agents are running, by asking the system for its processes. Not every agent notes which
+/// sessions are open, but a terminal that shows one is a process in the session's
+/// folder. This only looks: no process is started, signalled or attached to.
+namespace bloodlet
+
+pub struct AgentProcess {
+    agent: Agent
+    pid: u64
+    /// The name of the folder it runs in, or "" when the system doesn't say.
+    folder: str = ""
+    started_ms: i64 = 0
+    /// It was told to go on with an earlier session: this one, or whichever came last.
+    session: str = ""
+    resumes: bool = false
+    /// It serves any number of sessions, from any folder: a desktop app, or a server the user started.
+    wide: bool = false
+    /// The server that an agent keeps in the background, also after its last window has closed.
+    background: bool = false
+}
+
+pub service Processes {
+    /// The agents running as this user, or `None` when the system can't be asked. `others` is for
+    /// remembering which processes are none of them.
+    fn agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProcess>>
+}
+
+/// How each system is asked. Linux needs none of it, having `/proc`.
+extern service SystemCalls {
+    @target(os: "macos")
+    fn mac_pids(@ptr mut out: [u8], bytes: i32) -> i32 = "proc_listallpids";
+    @target(os: "macos")
+    fn mac_name(pid: i32, @ptr mut out: [u8], bytes: u32) -> i32 = "proc_name";
+    @target(os: "macos")
+    fn mac_info(pid: i32, what: i32, arg: u64, @ptr mut out: [u8], bytes: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    fn mac_sysctl(@ptr name: [i32], names: u32, @ptr mut out: [u8], mut bytes: u64, new: u64, new_bytes: u64) -> i32 = "sysctl";
+    @target(os: "windows")
+    fn win_snapshot(what: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows")
+    fn win_first(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    @target(os: "windows")
+    fn win_next(snapshot: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    @target(os: "windows")
+    fn win_open(rights: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    fn win_times(process: u64, mut created: u64, mut ended: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    /// Fills in the command line, as a length, an address, and then the text itself.
+    @target(os: "windows")
+    fn win_ask(process: u64, what: u32, @ptr mut out: [u8], bytes: u32, mut written: u32) -> i32 = "NtQueryInformationProcess";
+    @target(os: "windows")
+    fn win_close(handle: u64) -> i32 = "CloseHandle";
+}
+
+/// What a program's name says it is. A system may cut the name short, or add `.exe`.
+priv fn agent_named(name: str) -> Option<Agent> {
+    let n = std.text.ascii_lower_str(name)
+    // npm installs one under a name with a dot before it.
+    if n.starts_with("opencode") || n.starts_with(".opencode") { return .Some(.OpenCode) }
+    if n.starts_with("codex") { return .Some(.Codex) }
+    if n == "agy" || n == "agy.exe" || n.starts_with("antigravity") { return .Some(.Antigravity) }
+    .None
+}
+
+/// Tells what a process is for from its name and arguments, the program itself left out. `None` is
+/// another program.
+pub fn agent_process(name: str, args: Vec<str>, pid: u64, folder: str, started_ms: i64) -> Option<AgentProcess> {
+    let .Some(agent) = agent_named(name) else { return .None }
+    let p = AgentProcess { agent, pid, folder: folder.clone(), started_ms }
+    let command = ""
+    for i in 0..args.len() {
+        let a = args[i]
+        if command.len() == 0 && !a.starts_with("-") { command = a.clone() }
+        if a is "-c" | "--continue" { p.resumes = true }
+        if a is "-s" | "--session" | "-r" | "--resume" | "--conversation" { p.resumes = true; if i + 1 < args.len() { p.session = args[i + 1].clone() } }
+        for flag in ["--session=", "--resume=", "--conversation="] { if a.starts_with(flag) { p.resumes = true; p.session = a[flag.len()..a.len()].clone() } }
+    }
+    match agent {
+        .OpenCode => {
+            if args.any({ a => a == "--service" }) || command == "service" { p.background = true; return .Some(p) }
+            p.wide = name.starts_with("OpenCode") || name.contains("desktop") || command is "serve" | "web" | "acp"
+        }
+        .Antigravity => {
+            if args.any({ a => a == "server" }) { p.background = true; return .Some(p) }
+            p.wide = !name.starts_with("agy") || command is "acp" | "agentview" | "remote-control" || args.any({ a => a == "--hub" })
+        }
+        .Codex => {
+            if args.any({ a => a == "--managed-daemon" || a == "daemon" }) { p.background = true; return .Some(p) }
+            // An editor or the desktop app talks to one of these.
+            p.wide = name.starts_with("Codex") || command is "app-server" | "mcp-server"
+            for i in 0..args.len() {
+                if args[i] is "-C" | "--cd" && i + 1 < args.len() { p.folder = basename(args[i + 1]) }
+                if args[i] == "resume" && command == "resume" { p.resumes = true; if i + 1 < args.len() && !args[i + 1].starts_with("-") { p.session = args[i + 1].clone() } }
+            }
+        }
+        .Claude => ()
+    }
+    .Some(p)
+}
+
+pub layer SystemProcesses: Processes needs { std.sys.Fs, SystemCalls } {
+    fn agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProcess>> {
+        match std.os.target() {
+            .Linux => linux_agents(now_ms, mut others)
+            .MacOs => mac_agents()
+            .Windows => windows_agents()
+            _ => .None
+        }
+    }
+}
+
+// Linux
+
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()) } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Listing the processes is quick; reading the name of each is not. So one that was something else is
+/// only asked again every tenth time, in case it has become an agent since, as `exec` does.
+priv fn linux_agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProcess>> needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return .None }
+    // Some systems hide it, or have none.
+    // `12345.67 ...`: seconds since the start, to the hundredth.
+    let up = proc_text("/proc/uptime").split(" ")[0].replace(".", "").parse_i64() ?? 0
+    if up == 0 { return .None }
+    let booted_ms = now_ms - up * 10
+    let out: Vec<AgentProcess> = []
+    let still: Set<u64> = Set.new()
+    let turn = (now_ms / 1000).to_u64()
+    for d in all {
+        if d.name.len() == 0 || d.name.byte(0) < '0' || d.name.byte(0) > '9' { continue }
+        let pid = d.name.parse_u64() ?? 0
+        if (pid + turn) % 10 != 0 && others.contains(pid) { still.insert(pid); continue }
+        let dir = "/proc/${d.name}"
+        let name = proc_text("$dir/comm").trim().clone()
+        if agent_named(name) is .None { still.insert(pid); continue }
+        let line = proc_text("$dir/cmdline").split("\0")
+        let args: Vec<str> = []
+        for i in 1..std.num.max(line.len(), 1) { args.push(line[i].clone()) }
+        // Another user's: we may not ask where it runs, and could not read its sessions.
+        let cwd = try { std.sys.Fs.read_link("$dir/cwd")? } catch { std.sys.IoError { .. } => if name.starts_with("codex") { "" } else { continue } }
+        let stat = proc_text("$dir/stat")
+        let at = try { stat.rfind(")")? } catch { std.NotFound { .. } => continue }
+        let words = stat[at + 1..stat.len()].trim().split(" ")
+        if words.len() < 20 { continue }
+        // In hundredths of a second since the system started, whatever the machine.
+        let ticks = words[19].parse_i64() ?? 0
+        if agent_process(name, args, pid, basename(cwd), booted_ms + ticks * 10) is .Some(p) { out.push(p) }
+    }
+    others = move still
+    .Some(out)
+}
+
+// macOS
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+priv fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at) | (u32_at(b, at + 4) << 32) }
+
+/// The text at `at`, up to a zero.
+priv fn text_at(b: [u8], at: u64, end: u64) -> str {
+    let to = std.bytes.find_byte(b, at, end, 0)
+    std.text.from_utf8_lossy(b[at..to])
+}
+
+priv fn mac_agents() -> Option<Vec<AgentProcess>> needs { SystemCalls } {
+    let pids: Vec<u8> = Vec.filled(65_536, 0)
+    let n = SystemCalls.mac_pids(mut pids, 65_536)
+    if n <= 0 { return .None }
+    let out: Vec<AgentProcess> = []
+    for i in 0..std.num.min(n.to_u64(), 16_384) {
+        let pid = u32_at(pids, i * 4)
+        let id = pid.to_i32()
+        let named: Vec<u8> = Vec.filled(64, 0)
+        if SystemCalls.mac_name(id, mut named, 64) <= 0 { continue }
+        let name = text_at(named, 0, 64)
+        if agent_named(name) is .None { continue }
+        // `proc_bsdinfo`: when it started, in seconds and millionths.
+        let about: Vec<u8> = Vec.filled(136, 0)
+        if SystemCalls.mac_info(id, 3, 0, mut about, 136) != 136 { continue }
+        let started_ms = (u64_at(about, 120) * 1000 + u64_at(about, 128) / 1000).to_i64()
+        // `proc_vnodepathinfo`: the folder it is in comes first, its path after 152 bytes of other facts.
+        let where: Vec<u8> = Vec.filled(2352, 0)
+        let cwd = if SystemCalls.mac_info(id, 9, 0, mut where, 2352) == 2352 { text_at(where, 152, 1176) } else { "" }
+        if agent_process(name, mac_args(id), pid, basename(cwd), started_ms) is .Some(p) { out.push(p) }
+    }
+    .Some(out)
+}
+
+/// `KERN_PROCARGS2`: how many arguments, the program's path, zeros, and then the arguments.
+priv fn mac_args(pid: i32) -> Vec<str> needs { SystemCalls } {
+    let size: u64 = 1_048_576
+    let b: Vec<u8> = Vec.filled(size, 0)
+    let args: Vec<str> = []
+    let name: [i32; 3] = [1, 49, pid]
+    if SystemCalls.mac_sysctl(name, 3, mut b, mut size, 0, 0) != 0 || size < 8 { return args }
+    let left = u32_at(b, 0)
+    let at = std.bytes.find_byte(b, 4, size, 0)
+    while at < size && b[at] == 0 { at += 1 }
+    let first = true
+    while left > 0 && at < size {
+        let to = std.bytes.find_byte(b, at, size, 0)
+        if !first { args.push(std.text.from_utf8_lossy(b[at..to])) }
+        first = false
+        at = to + 1
+        left -= 1
+    }
+    args
+}
+
+// Windows
+
+/// Windows text as ours. Names and flags matter here, and those are plain.
+priv fn wide_text(b: [u8], at: u64, bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = at
+    while i + 1 < at + bytes && i + 1 < b.len() {
+        let c = u16_at(b, i)
+        if c == 0 { break }
+        out.push_byte(if c < 128 { c.to_u8() } else { '?' })
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The arguments of a command line, the program left out.
+pub fn split_command(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted = false
+    let any = false
+    let program = true
+    let b: [u8] = line
+    for i in 0..b.len() {
+        if b[i] == '"' { quoted = !quoted; any = true }
+        else if (b[i] == ' ' || b[i] == '\t') && !quoted {
+            if any { if !program { out.push(std.text.from_utf8_lossy(word.view_of())) }; program = false }
+            word.clear()
+            any = false
+        }
+        else { word.push_byte(b[i]); any = true }
+    }
+    if any && !program { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Windows doesn't say which folder another process is in without reading its memory, so it stays unknown.
+priv fn windows_agents() -> Option<Vec<AgentProcess>> needs { SystemCalls } {
+    let all = SystemCalls.win_snapshot(2, 0)
+    if all == 0 || all == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    // `PROCESSENTRY32W`, which begins with its own size.
+    let entry: Vec<u8> = Vec.filled(568, 0)
+    entry[0] = 56
+    entry[1] = 2
+    let out: Vec<AgentProcess> = []
+    let more = SystemCalls.win_first(all, mut entry)
+    while more != 0 {
+        let name = wide_text(entry, 44, 520)
+        let pid = u32_at(entry, 8)
+        if agent_named(name) is .Some(_) {
+            // The right to ask for little more than when it started; refused for other users' processes.
+            let process = SystemCalls.win_open(0x1000, 0, pid.to_u32())
+            if process != 0 {
+                let created: u64 = 0
+                let (ended, kernel, user): (u64, u64, u64) = (0, 0, 0)
+                let _ = SystemCalls.win_times(process, mut created, mut ended, mut kernel, mut user)
+                let line: Vec<u8> = Vec.filled(65_552, 0)
+                let written: u32 = 0
+                let said = SystemCalls.win_ask(process, 60, mut line, 65_552, mut written) >= 0
+                let _ = SystemCalls.win_close(process)
+                let args = if said { split_command(wide_text(line, 16, u16_at(line, 0))) } else { [] }
+                // Tenths of a microsecond since 1601.
+                let started_ms = (created / 10_000).to_i64() - 11_644_473_600_000
+                if agent_process(name, args, pid, "", started_ms) is .Some(p) { out.push(p) }
+            }
+        }
+        more = SystemCalls.win_next(all, mut entry)
+    }
+    let _ = SystemCalls.win_close(all)
+    .Some(out)
+}
