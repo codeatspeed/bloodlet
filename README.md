@@ -106,7 +106,24 @@ The [guide](docs/guide.md) has the rest: every limit it shows, your own prices, 
 | `--update-prices` | Fetches today's model prices with `curl` and exits. Nothing else uses the network |
 | `--wsl-win` | Also reads the logs of Windows users under `/mnt/c/Users` |
 
-@@BENCH@@
+## Next to other tools
+
+Other tools read the same logs. Most of them answer "what did I spend?"; Bloodlet is for watching the agents that run now.
+
+| | Report | Its memory | Live screen's memory | CPU at rest | Shows a new turn after |
+| --- | --- | --- | --- | --- | --- |
+| **bloodlet** | 150 ms | **10 MB** | **11 MB** | 2.1% | **0.2 s** |
+| ccusage 20.1.4 | **48 ms** | 18 MB | no live screen | | |
+| tokscale 4.27.2 | 95 ms | 44 MB | 46 MB | 2.0% | when you press `r` |
+| splitrail 3.13.3 | 908 ms | 120 MB | 69 MB | **0.2%** | 1.4 s |
+| claude-monitor 4.0.2 | 1.5 s | 46 MB | 207 MB | 12.1% | 3.2 s |
+| toktrack 2.23.0 | 2.4 s | 22 MB | 22 MB | 1.4% | when you press `r` |
+| codeburn 0.9.29 | 2.5 s | 313 MB | 341 MB | 18.8% | 60 s |
+
+Measured on 2026-12-25 over 100 MB of generated logs, on a 6-CPU Linux server. The report is the best of five after a
+first one, since some tools save what they have read. They don't all do the same work: Bloodlet reads the last 24 hours,
+the others all of the history, and claude-monitor reads only Claude Code. For totals by day or month, use one of them: ccusage and
+tokscale are faster at a report, and Bloodlet keeps no history. [How it was measured](https://github.com/codeatspeed/bloodlet/tree/main/bench).
 
 ## How far to trust it
 
