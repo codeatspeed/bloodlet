@@ -156,4 +156,4 @@ finally:
         try:
             if f'HOME={home}' in open(f'/proc/{p}/environ').read(): print(which,'| background server was still running, now stopped'); os.kill(int(p),15)
         except OSError: pass
-    shutil.rmtree(home,ignore_errors=True)
+    time.sleep(1); shutil.rmtree(home,ignore_errors=True)
