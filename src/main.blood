@@ -1,7 +1,7 @@
 /// `bloodlet`: a read-only, zero-proxy monitor for what AI coding agents are spending.
 namespace bloodlet
 
-pub const VERSION: str = "bloodlet 0.1.0"
+pub const VERSION: str = "bloodlet 0.2.0"
 
 pub struct Options {
     json: bool = false
@@ -11,15 +11,16 @@ pub struct Options {
     gore: bool = true
     silent: bool = false
     wsl: bool = false
-    plan: Plan = .Api
+    /// Fetch prices and do nothing else; `print` them instead of saving them.
+    update: bool = false
+    print: bool = false
 }
 
 const HELP: str = """
-bloodlet: see what your AI coding agents are burning, live.
+bloodlet: htop for AI coding agents. See what each one is burning, live.
 
 Usage: bloodlet [options]
 
-  --plan pro|max|ultra  show a subscription's quota instead of dollars (default: api)
   --json                print a JSON snapshot every 500 ms instead of the dashboard
   --once                print one JSON snapshot and exit
   --demo                show a simulated runaway loop; reads none of your logs
@@ -27,10 +28,14 @@ Usage: bloodlet [options]
   --silent              never ring the bell
   --tui                 always draw in cells, even inside the Tern terminal
   --wsl-win             also read the logs of Windows users under /mnt/c/Users
+  --update-prices       fetch today's model prices with curl, save them and exit;
+                        nothing else here uses the network
   -V, --version         print the version
   -h, --help            print this help
 
-Prices can be changed in ~/.config/bloodlet/pricing.json.
+There is nothing to set up: it finds the agents on this machine, and whether each runs on a
+subscription or an API key. Press ? inside for the keys. Your own prices can go in
+~/.config/bloodlet/pricing.json.
 """
 
 /// Reads the command line; the error is a message for the user.
@@ -40,8 +45,6 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        let value: Option<str> = .None
-        if a.starts_with("--plan=") { value = .Some(a[7..a.len()].clone()); a = "--plan" }
         match a {
             "--json" => { o.json = true }
             "--once" => { o.once = true }
@@ -50,27 +53,53 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
             "--no-gore" => { o.gore = false }
             "--silent" => { o.silent = true }
             "--wsl-win" => { o.wsl = true }
-            "--plan" => {
-                let name = match value { .Some(v) => v.clone(), .None => if i < args.len() { i += 1; args[i - 1].clone() } else { "" } }
-                match parse_plan(name) { .Some(p) => o.plan = p, .None => return .Err("--plan takes pro, max, ultra or api") }
-            }
+            "--update-prices" => { o.update = true }
+            "--print" => { o.print = true }
+            // 0.1 had to be told; now it looks.
+            _ if a == "--plan" || a.starts_with("--plan=") => return .Err("--plan is gone: each agent's plan or API key is found by itself")
             _ => return .Err("unknown option $a; see bloodlet --help")
         }
     }
     .Ok(o)
 }
 
-/// The built-in prices with the user's own on top. A broken file is reported, not fatal.
-fn load_pricing() -> Pricing needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let p = Pricing.new()
-    let config = match std.sys.Env.var("XDG_CONFIG_HOME") {
-        .Some(d) if d.len() > 0 => d.clone()
-        _ => "${std.sys.Env.var("HOME") ?? ""}/.config"
+fn config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(d) if d.len() > 0 => "$d/bloodlet"
+        _ => "${std.sys.Env.var("HOME") ?? ""}/.config/bloodlet"
     }
-    let path = "$config/bloodlet/pricing.json"
+}
+
+/// The built-in prices, under newer ones once fetched, under the user's own. A broken file is
+/// reported, not fatal.
+fn load_pricing() -> Pricing needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = config_dir()
+    let p = Pricing.new()
+    let fetched: Option<str> = try std.sys.Fs.read_text("$dir/prices.txt")
+    // A list fetched before this version was built is older than what is built in.
+    if fetched is .Some(list) { if list_day(list) > list_day(PRICE_LIST) { p.add_list(list) } }
+    let path = "$dir/pricing.json"
     let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return p, std.Malformed { .. } => "?" }
-    try { p.apply(text)? } catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("bloodlet: $path is not valid pricing JSON; using built-in prices"); return Pricing.new() } }
-    p
+    let own = p.clone()
+    try { own.apply(text)? } catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("bloodlet: $path is not valid pricing JSON; ignoring it"); return p } }
+    own
+}
+
+/// `--update-prices`: the one thing here that uses the network, and only when asked. It writes one
+/// file, bloodlet's own.
+fn update_prices(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    for a in ["-fsSL", "--compressed", "--proto", "=https", "--max-time", "60", PRICE_URL] { std.sys.arg(mut cmd, a) }
+    let got = try { std.sys.run_bytes(cmd, 67_108_864)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodlet: curl is needed to fetch prices, and could not be run"); return 1 } }
+    if !(got.status is .Code { code: 0 }) { std.sys.Stdio.eprintln("bloodlet: could not fetch the prices: ${std.text.from_utf8_lossy(got.stderr.view_of()).trim()}"); return 1 }
+    let prices = listed_prices(got.stdout.view_of(), Pricing.known().rows)
+    // A page of something else, or a file that changed its shape.
+    if prices.len() < 20 { std.sys.Stdio.eprintln("bloodlet: that was not the price list; nothing changed"); return 1 }
+    let list = write_list(std.time.format_rfc3339(std.sys.Clock.wall())[0..10].clone(), prices)
+    if o.print { return print_out(list) }
+    let dir = config_dir()
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/prices.txt", list)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodlet: could not write $dir/prices.txt"); return 1 } }
+    print_out("${prices.len()} prices saved to $dir/prices.txt\n")
 }
 
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -81,9 +110,6 @@ fn midnight_ms(now_ms: i64) -> i64 needs { std.sys.Clock } {
     let local = now_ms + zone_s * 1000
     local - local % DAY_MS - zone_s * 1000
 }
-
-/// What a plan needs to look back over: its longest window.
-fn window_ms(plan: Plan) -> i64 { if plan is .Api { DAY_MS } else { WEEK_MS } }
 
 fn print_out(text: str) -> u8 needs { std.sys.Stdio } { try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0 } catch { std.sys.IoError { .. } => 1 } }
 
@@ -99,7 +125,7 @@ fn run_demo_json(o: Options) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     while at <= DEMO_MS {
         d.play(mut e, at)
         out.clear()
-        render_json(e, o.plan, 0, false, true, mut out)
+        render_json(e, 0, false, true, mut out)
         let open = try { std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
         if !open || o.once { return 0 }
         at += JSON_EVERY_MS
@@ -112,7 +138,7 @@ fn run_demo_json(o: Options) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
 /// Prints snapshots until the reader goes away; one, after everything is read, for `once`.
 fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let e = Engine.new(load_pricing(), wall_ms())
-    let c = Collector.new(find_places(o.wsl), window_ms(o.plan))
+    let c = Collector.new(find_places(o.wsl), DAY_MS)
     let out = std.bytes.Bytes.with_capacity(65_536)
     loop {
         let now = wall_ms()
@@ -121,7 +147,7 @@ fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, st
         e.advance(wall_ms())
         if !(o.once && more) {
             out.clear()
-            render_json(e, o.plan, midnight_ms(e.now_ms), more, false, mut out)
+            render_json(e, midnight_ms(e.now_ms), more, false, mut out)
             let open = try { std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
             if !open || o.once { return 0 }
         }
@@ -130,10 +156,10 @@ fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, st
     }
 }
 
-fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
     if o.json || o.once { return if o.demo { run_demo_json(o) } else { run_json(o) } }
     let now = wall_ms()
-    let a = if o.demo { App.new(o, Pricing.new(), Feed.demo(now), now) } else { App.new(o, load_pricing(), Feed.live(Collector.new(find_places(o.wsl), window_ms(o.plan))), now) }
+    let a = if o.demo { App.new(o, Pricing.new(), Feed.demo(now), now) } else { App.new(o, load_pricing(), Feed.live(Collector.new(find_places(o.wsl), DAY_MS)), now) }
     if !o.tui && std.sys.Stdio.is_tty(1) { if run_native(o, mut a) is .Some(code) { return code } }
     run_tui(o, a)
 }
@@ -145,7 +171,7 @@ pub fn main() -> u8 {
         if args.any({ a => a == "--help" || a == "-h" }) { return print_out(HELP) }
         if args.any({ a => a == "--version" || a == "-V" }) { return print_out("$VERSION\n") }
         match parse_options(args) {
-            .Ok(o) => run(o)
+            .Ok(o) => if o.update { update_prices(o) } else { provide { ReadOnlyFs } { run(o) } }
             .Err(why) => { std.sys.Stdio.eprintln("bloodlet: $why"); 2 }
         }
     }

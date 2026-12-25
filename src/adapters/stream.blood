@@ -8,6 +8,8 @@ pub struct Stream {
     file: u64
     session: str = ""
     lane: u64 = 0
+    /// What a subagent was started for.
+    lane_name: str = ""
     project: str = ""
     model: str = ""
     /// Codex: the running total last seen, so a repeated notice isn't billed twice.
@@ -24,30 +26,34 @@ priv const RESULT_HEAD: u64 = 600
 /// Text and size of a tool's answer: a string, or a list of blocks with `text` in them.
 pub struct Answer { text: str, bytes: u64 }
 
-/// Reads an answer. `text` holds only its beginning, enough to tell what went wrong.
-pub fn read_answer(c: std.json.Cursor) -> Answer fails { std.json.Bad } {
-    let k = c.kind()?
-    if k is .Str {
-        let raw = c.as_str_raw()?
-        return Answer { text: head_text(raw), bytes: raw.len() }
+/// Reads an answer. `text` holds only its beginning, enough to tell what went wrong, and nothing
+/// unless `want_text`.
+pub fn skim_answer(b: [u8], m: Member, want_text: bool) -> Answer {
+    if b[m.from] != '[' {
+        let raw = if b[m.from] == '"' { m.text(b) } else { m.value(b) }
+        return Answer { text: if want_text { head_text(raw) } else { "" }, bytes: raw.len() }
     }
     let out = Answer { text: "", bytes: 0 }
-    if k is .Array {
-        let each = c
-        while each.next_elem()? is .Some(b) {
-            if !(b.kind()? is .Object) { continue }
-            if b.opt_str_raw("text")? is .Some(raw) {
-                out.bytes += raw.len()
-                if out.text.len() < RESULT_HEAD { out.text.push(head_text(raw)); out.text.push("\n") }
-            } else {
-                // An image is some fifteen hundred tokens whatever its file weighs.
-                out.bytes += 6000
-            }
-        }
-        return out
+    let each = Walk.new(b, m.from)
+    while each.next(b) is .Some(part) {
+        if b[part.from] != '{' { continue }
+        let said: Option<Member> = .None
+        let w = Walk.new(b, part.from)
+        while w.next(b) is .Some(f) { if f.is(b, "text") { said = .Some(f) } }
+        // An image is some fifteen hundred tokens whatever its file weighs.
+        let .Some(t) = said else { out.bytes += 6000; continue }
+        let raw = t.text(b)
+        out.bytes += raw.len()
+        if want_text && out.text.len() < RESULT_HEAD { out.text.push(head_text(raw)); out.text.push("\n") }
     }
+    out
+}
+
+/// The same for a value `std.json` has found.
+pub fn read_answer(c: std.json.Cursor, want_text: bool) -> Answer fails { std.json.Bad } {
     let raw = c.raw()?
-    Answer { text: head_text(raw), bytes: raw.len() }
+    if raw.len() == 0 { return Answer { text: "", bytes: 0 } }
+    skim_answer(raw, Member { from: 0, to: raw.len() }, want_text)
 }
 
 /// The start of a JSON string's inside, its escapes undone.
@@ -55,9 +61,11 @@ pub fn head_text(raw: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(RESULT_HEAD)
     let i: u64 = 0
     while i < raw.len() && out.len() < RESULT_HEAD {
-        let c = raw[i]
-        i += 1
-        if c != '\\' || i >= raw.len() { out.push_byte(c); continue }
+        // Everything up to the next escape goes over in one piece.
+        let to = std.bytes.find_byte(raw, i, std.num.min(raw.len(), i + RESULT_HEAD - out.len()), '\\')
+        out.push_bytes(raw[i..to])
+        i = to + 1
+        if i >= raw.len() || out.len() >= RESULT_HEAD { break }
         let e = raw[i]
         i += 1
         match e {

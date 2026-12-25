@@ -16,6 +16,8 @@ pub struct Price {
     long_out: f64 = 1.0
     /// Twice the price from 2027-01-01, when the introductory rate ends.
     doubles_2027: bool = false
+    /// Checked against the maker's own page where models.dev says otherwise, so no list replaces it.
+    pinned: bool = false
     /// Not a published price: a guess from the family, for models newer than this table.
     guess: bool = false
 }
@@ -36,8 +38,9 @@ priv fn flat(prefix: str, input: f64, output: f64, cache_read: f64) -> Price {
     Price { prefix: prefix.clone(), input, output, cache_read, cache_write: input, cache_write_1h: input }
 }
 
-/// List prices on 2026-12-24.
-pub fn builtin_prices() -> Vec<Price> {
+/// Prices looked up by hand, on 2026-12-24, for the models that agents use most, and a guess for
+/// each family's next one. The generated list in `prices.blood` goes on top.
+priv fn known_prices() -> Vec<Price> {
     [
         anthropic("claude-fable-5-2", 8.0, 40.0, 0.2)
         anthropic("claude-mythos-5-2", 8.0, 40.0, 0.2)
@@ -92,10 +95,10 @@ pub fn builtin_prices() -> Vec<Price> {
         flat("gemini-4-neon", 3.0, 15.0, 0.15)
         flat("gemini-4-hydrogen", 1.5, 7.5, 0.075)
         flat("gemini-helium", 1.5, 7.5, 0.075)
-        Price { doubles_2027: true, ..flat("gemini-3.8-flash", 0.75, 3.75, 0.075) }
-        Price { doubles_2027: true, ..flat("gemini-3.6-flash", 0.75, 3.75, 0.075) }
+        Price { doubles_2027: true, pinned: true, ..flat("gemini-3.8-flash", 0.75, 3.75, 0.075) }
+        Price { doubles_2027: true, pinned: true, ..flat("gemini-3.6-flash", 0.75, 3.75, 0.075) }
         flat("gemini-3.5-flash-lite", 0.3, 2.5, 0.03)
-        flat("gemini-3.5-flash", 1.5, 9.0, 0.15)
+        Price { pinned: true, ..flat("gemini-3.5-flash", 1.5, 9.0, 0.15) }
         Price { long_above: 200_000, long_in: 2.0, long_out: 1.5, ..flat("gemini-3.1-pro", 2.0, 12.0, 0.2) }
         flat("gemini-3.1-flash-lite", 0.25, 1.5, 0.025)
         Price { long_above: 200_000, long_in: 2.0, long_out: 1.5, ..flat("gemini-3-pro", 2.0, 12.0, 0.2) }
@@ -107,34 +110,43 @@ pub fn builtin_prices() -> Vec<Price> {
     ]
 }
 
+/// How large a subscription is, roughly.
 @derive(Copy, Eq)
-pub enum Plan { Api, Pro, Max, Ultra }
+pub enum Tier { Pro, Max, Ultra }
 
-pub fn Plan.label(p: Plan) -> str { match p { .Api => "api", .Pro => "pro", .Max => "max", .Ultra => "ultra" } }
+priv fn tier_name(t: Tier) -> str { match t { .Pro => "pro", .Max => "max", .Ultra => "ultra" } }
 
-pub fn Plan.next(p: Plan) -> Plan { match p { .Api => .Pro, .Pro => .Max, .Max => .Ultra, .Ultra => .Api } }
-
-pub fn parse_plan(s: str) -> Option<Plan> {
-    match s { "api" => .Some(.Api), "pro" => .Some(.Pro), "max" => .Some(.Max), "ultra" => .Some(.Ultra), _ => .None }
+/// The size of a plan by the name its provider gives it. An unknown one counts as small, so that
+/// what is left is never overstated.
+pub fn tier_of(plan: str) -> Tier {
+    if plan.contains("20x") { .Ultra } else if plan.contains("5x") || plan == "max" { .Max } else { .Pro }
 }
 
 /// A subscription's allowance in API-equivalent dollars. Providers do not publish these, so they
-/// are estimates, used only until a provider's own percentage is found on this machine.
+/// are estimates, used only to move a provider's own percentage along until its next one.
 @derive(Copy)
 pub struct Allowance { five_hour: f64, week: f64 }
 
 pub struct Pricing { rows: Vec<Price>, pro: Allowance, max: Allowance, ultra: Allowance }
 
+/// The prices this version was built with.
 pub fn Pricing.new() -> Pricing {
+    let p = Pricing.known()
+    p.add_list(PRICE_LIST)
+    p
+}
+
+/// Only the prices written down in this file.
+pub fn Pricing.known() -> Pricing {
     Pricing {
-        rows: builtin_prices()
+        rows: known_prices()
         pro: Allowance { five_hour: 10.0, week: 80.0 }
         max: Allowance { five_hour: 50.0, week: 400.0 }
         ultra: Allowance { five_hour: 200.0, week: 1600.0 }
     }
 }
 
-pub fn Pricing.allowance(p: Pricing, plan: Plan) -> Allowance { match plan { .Api | .Pro => p.pro, .Max => p.max, .Ultra => p.ultra } }
+pub fn Pricing.allowance(p: Pricing, tier: Tier) -> Allowance { match tier { .Pro => p.pro, .Max => p.max, .Ultra => p.ultra } }
 
 /// The bare model name: no provider path, no cloud prefix, lower case.
 pub fn model_key(model: str) -> str {
@@ -148,20 +160,22 @@ pub fn Pricing.find(p: Pricing, model: str) -> Option<u64> {
     let key = model_key(model)
     // Free tiers carry their paid sibling's name.
     if key.len() == 0 || key.ends_with("-free") || key.ends_with(":free") { return .None }
+    longest(p.rows, key)
+}
+
+/// The row whose prefix fits `key` best.
+pub fn longest(rows: Vec<Price>, key: str) -> Option<u64> {
     let best: Option<u64> = .None
-    for i in 0..p.rows.len() {
-        if !key.starts_with(p.rows[i].prefix) { continue }
-        if best is .Some(b) { if p.rows[b].prefix.len() >= p.rows[i].prefix.len() { continue } }
+    for i in 0..rows.len() {
+        if !key.starts_with(rows[i].prefix) { continue }
+        if best is .Some(b) { if rows[b].prefix.len() >= rows[i].prefix.len() { continue } }
         best = .Some(i)
     }
     best
 }
 
-/// What `e`'s tokens cost in dollars at list price.
-pub fn Pricing.cost(p: Pricing, e: AgentEvent) -> f64 {
-    let .Some(i) = p.find(e.model) else { return e.reported_cost }
-    if e.reported_cost > 0.0 { return e.reported_cost }
-    let r = p.rows[i]
+/// What `e`'s tokens cost in dollars at this list price.
+pub fn Price.cost(r: Price, e: AgentEvent) -> f64 {
     let prompt = if e.prompt_tokens > 0 { e.prompt_tokens } else { e.tokens_in + e.cache_read + e.cache_write }
     let long = r.long_above > 0 && prompt > r.long_above
     let scale = (if e.fast { 2.0 } else { 1.0 }) * (if r.doubles_2027 && e.timestamp_ms >= YEAR_2027_MS { 2.0 } else { 1.0 })
@@ -193,8 +207,8 @@ pub fn Pricing.apply(mut p: Pricing, json: str) fails { std.json.Bad } {
         }
     }
     if root.opt_field("plans")? is .Some(plans) {
-        for plan in [Plan.Pro, Plan.Max, Plan.Ultra] {
-            let .Some(f) = plans.opt_field(plan.label())? else { continue }
+        for plan in [Tier.Pro, Tier.Max, Tier.Ultra] {
+            let .Some(f) = plans.opt_field(tier_name(plan))? else { continue }
             let was = p.allowance(plan)
             let now = Allowance { five_hour: f.f64_or("five_hour_usd", was.five_hour)?, week: f.f64_or("week_usd", was.week)? }
             match plan { .Max => p.max = now, .Ultra => p.ultra = now, _ => p.pro = now }

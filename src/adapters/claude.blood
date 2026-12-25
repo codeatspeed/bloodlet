@@ -7,50 +7,70 @@ namespace bloodlet
 @derive(Copy)
 pub struct Billed { file: u64, input: u64, output: u64, cache_read: u64, cache_write: u64, cache_write_1h: u64 }
 
-pub fn claude_line(mut seen: Map<u64, Billed>, mut st: Stream, line: [u8], mut sink: Sink) {
-    // Only answers and billed turns matter. Most of a transcript is neither: skip it unparsed.
-    let answers = has(line, "\"tool_result\"")
-    if !answers && !has(line, "\"usage\"") { return }
-    try { claude_record(mut seen, mut st, std.json.Cursor.new(line), mut sink)? } catch { std.json.Bad { .. } => () }
-}
-
-priv fn claude_record(mut seen: Map<u64, Billed>, mut st: Stream, root: std.json.Cursor, mut sink: Sink) fails { std.json.Bad } {
+/// Reads each field once, in the order it comes, and stops as soon as the line turns out to be
+/// neither an answer nor a billed turn, or nothing more is needed: the second half of an answer's
+/// line is another copy of the answer.
+pub fn claude_line(mut seen: Map<u64, Billed>, mut st: Stream, b: [u8], mut sink: Sink) {
     let kind = ""
     let at_ms: i64 = 0
-    let session = ""
-    let c = root
-    while c.next_field()? is .Some(f) {
-        let k = std.text.from_utf8_lossy(f.key_raw)
-        match k {
-            "type" => { kind = f.value.as_str()? }
-            "timestamp" => { at_ms = parse_ms(f.value.as_str()?) }
-            "sessionId" => { session = f.value.as_str()? }
-            "cwd" => { if st.project.len() == 0 { st.project = basename(f.value.as_str()?) } }
-            _ => ()
-        }
+    let message: Option<Member> = .None
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "message") { message = .Some(f) }
+        else if f.is(b, "type") { kind = f.str(b); if kind != "assistant" && kind != "user" { return } }
+        else if f.is(b, "timestamp") { at_ms = parse_ms(f.str(b)) }
+        else if f.is(b, "sessionId") { if st.session.len() == 0 { st.session = f.str(b) } }
+        else if f.is(b, "cwd") { if st.project.len() == 0 { st.project = basename(f.str(b)) } }
+        else { continue }
+        if message is .Some(_) && kind.len() > 0 && at_ms > 0 && st.session.len() > 0 && st.project.len() > 0 { break }
     }
-    let .Some(m) = root.opt_field("message")? else { return }
-    if st.session.len() == 0 { st.session = move session }
-    if kind == "assistant" { claude_turn(mut seen, mut st, m, at_ms, mut sink)? }
-    else if kind == "user" { claude_answers(st, m, at_ms, mut sink)? }
+    let .Some(m) = message else { return }
+    if kind == "assistant" { claude_turn(mut seen, mut st, b, m, at_ms, mut sink) }
+    else if kind == "user" { claude_answers(st, b, m, at_ms, mut sink) }
 }
 
-priv fn claude_turn(mut seen: Map<u64, Billed>, mut st: Stream, m: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
-    let model = m.str_or("model", "")?
+/// `usage`, with the one-hour share of the cache writes from the object inside it.
+priv fn claude_usage(b: [u8], u: Member, file: u64, mut fast: bool) -> Billed {
+    let n = Billed { file, input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0 }
+    let w = Walk.new(b, u.from)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "input_tokens") { n.input = f.count(b) }
+        else if f.is(b, "output_tokens") { n.output = f.count(b) }
+        else if f.is(b, "cache_read_input_tokens") { n.cache_read = f.count(b) }
+        else if f.is(b, "cache_creation_input_tokens") { n.cache_write = f.count(b) }
+        else if f.is(b, "speed") { fast = f.str(b) == "fast" }
+        else if f.is(b, "cache_creation") {
+            let c = Walk.new(b, f.from)
+            while c.next(b) is .Some(g) { if g.is(b, "ephemeral_1h_input_tokens") { n.cache_write_1h = g.count(b) } }
+        }
+    }
+    n
+}
+
+priv fn claude_turn(mut seen: Map<u64, Billed>, mut st: Stream, b: [u8], m: Member, at_ms: i64, mut sink: Sink) {
+    let model = ""
+    let id: Option<Member> = .None
+    let usage: Option<Member> = .None
+    let blocks: Option<Member> = .None
+    let w = Walk.new(b, m.from)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "model") { model = f.str(b) }
+        else if f.is(b, "id") { id = .Some(f) }
+        else if f.is(b, "content") { blocks = .Some(f) }
+        else if f.is(b, "usage") { usage = .Some(f) }
+        else { continue }
+        if model.len() > 0 && id is .Some(_) && blocks is .Some(_) && usage is .Some(_) { break }
+    }
     // Notices Claude Code writes in the model's name cost nothing.
     if model.starts_with("<") { return }
-    let .Some(id) = m.opt_str_raw("id")? else { return }
-    let key = hash_bytes(id)
-    let fresh = AgentEvent { kind: .Turn, session_id: st.session.clone(), lane: st.lane, agent: .Claude, project: st.project.clone(), model: model.clone(), timestamp_ms: at_ms }
+    let .Some(named) = id else { return }
+    let key = hash_bytes(named.text(b))
+    let fresh = AgentEvent { kind: .Turn, session_id: st.session.clone(), lane: st.lane, lane_name: st.lane_name.clone(), agent: .Claude, project: st.project.clone(), model: model.clone(), timestamp_ms: at_ms }
     st.model = move model
     let mine = true
-    if m.opt_field("usage")? is .Some(u) {
-        let hour: u64 = 0
-        if u.opt_field("cache_creation")? is .Some(cc) { if cc.kind()? is .Object { hour = cc.u64_or("ephemeral_1h_input_tokens", 0)? } }
-        let now = Billed {
-            file: st.file, input: u.u64_or("input_tokens", 0)?, output: u.u64_or("output_tokens", 0)?
-            cache_read: u.u64_or("cache_read_input_tokens", 0)?, cache_write: u.u64_or("cache_creation_input_tokens", 0)?, cache_write_1h: hour
-        }
+    if usage is .Some(u) {
+        let fast = false
+        let now = claude_usage(b, u, st.file, mut fast)
         let was = seen.get_cloned(key)
         let old = was ?? Billed { file: st.file, input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0 }
         mine = old.file == st.file
@@ -67,43 +87,60 @@ priv fn claude_turn(mut seen: Map<u64, Billed>, mut st: Stream, m: std.json.Curs
                 tokens_in: most.input - old.input, tokens_out: most.output - old.output
                 cache_read: most.cache_read - old.cache_read, cache_write: most.cache_write - old.cache_write
                 cache_write_1h: most.cache_write_1h - old.cache_write_1h
-                prompt_tokens: most.input + most.cache_read + most.cache_write
-                fast: (u.opt_str("speed")? ?? "") == "fast"
+                prompt_tokens: most.input + most.cache_read + most.cache_write, fast
                 ..fresh.clone()
             })
         }
     }
     // Calls copied from another file were counted there.
     if !mine { return }
-    let .Some(content) = m.opt_field("content")? else { return }
-    if !(content.kind()? is .Array) { return }
-    let each = content
-    while each.next_elem()? is .Some(b) {
-        if (b.opt_str("type")? ?? "") != "tool_use" { continue }
-        let name = b.str_or("name", "tool")?
-        let call_id = hash_bytes(b.opt_str_raw("id")? ?? [])
-        let e = AgentEvent { kind: .Call, tool_name: name.clone(), call_id, ..fresh.clone() }
-        if b.opt_field("input")? is .Some(input) { e.tool_input_hash = call_hash(name, input); e.tool_target = call_target(input) }
+    let .Some(content) = blocks else { return }
+    if b[content.from] != '[' { return }
+    let each = Walk.new(b, content.from)
+    while each.next(b) is .Some(block) {
+        let e = AgentEvent { kind: .Call, tool_name: "tool", ..fresh.clone() }
+        let called = false
+        let input: Option<Member> = .None
+        let c = Walk.new(b, block.from)
+        while c.next(b) is .Some(f) {
+            if f.is(b, "type") { called = f.str(b) == "tool_use"; if !called { break } }
+            else if f.is(b, "id") { e.call_id = hash_bytes(f.text(b)) }
+            else if f.is(b, "name") { e.tool_name = f.str(b) }
+            else if f.is(b, "input") { input = .Some(f) }
+        }
+        if !called { continue }
+        if input is .Some(f) { let args = std.json.Cursor.new(f.value(b)); e.tool_input_hash = call_hash(e.tool_name, args); e.tool_target = call_target(args) }
         sink.events.push(move e)
     }
 }
 
-priv fn claude_answers(st: Stream, m: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
-    let .Some(content) = m.opt_field("content")? else { return }
-    if !(content.kind()? is .Array) { return }
-    let each = content
-    while each.next_elem()? is .Some(b) {
-        if (b.opt_str("type")? ?? "") != "tool_result" { continue }
-        let failed = b.bool_or("is_error", false)?
-        let e = AgentEvent {
-            kind: .Result, session_id: st.session.clone(), lane: st.lane, agent: .Claude, timestamp_ms: at_ms
-            call_id: hash_bytes(b.opt_str_raw("tool_use_id")? ?? []), is_error: failed
-        }
-        if b.opt_field("content")? is .Some(body) {
-            let a = read_answer(body)?
-            e.result_tokens = estimate_tokens(a.bytes)
-            if failed { e.error_sig = error_signature(a.text) }
-        }
-        sink.events.push(move e)
+priv fn claude_answers(st: Stream, b: [u8], m: Member, at_ms: i64, mut sink: Sink) {
+    let w = Walk.new(b, m.from)
+    while w.next(b) is .Some(f) {
+        if !f.is(b, "content") { continue }
+        if b[f.from] != '[' { return }
+        let each = Walk.new(b, f.from)
+        while each.next(b) is .Some(block) { claude_answer(st, b, block, at_ms, mut sink) }
+        return
     }
+}
+
+priv fn claude_answer(st: Stream, b: [u8], block: Member, at_ms: i64, mut sink: Sink) {
+    let answered = false
+    let body: Option<Member> = .None
+    let e = AgentEvent { kind: .Result, session_id: st.session.clone(), lane: st.lane, agent: .Claude, timestamp_ms: at_ms }
+    let w = Walk.new(b, block.from)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "type") { answered = f.str(b) == "tool_result"; if !answered { return } }
+        else if f.is(b, "tool_use_id") { e.call_id = hash_bytes(f.text(b)) }
+        else if f.is(b, "is_error") { e.is_error = f.is_true(b) }
+        else if f.is(b, "content") { body = .Some(f) }
+    }
+    if !answered { return }
+    if body is .Some(said) {
+        let a = skim_answer(b, said, e.is_error)
+        e.result_tokens = estimate_tokens(a.bytes)
+        if e.is_error { e.error_sig = error_signature(a.text) }
+    }
+    sink.events.push(move e)
 }

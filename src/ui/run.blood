@@ -26,13 +26,13 @@ pub fn App.new(o: Options, move pricing: Pricing, move feed: Feed, now_ms: i64) 
     let zone_s = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ms * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
     let demo = feed.demo is .Some(_)
     App {
-        ui: Ui { plan: o.plan, gore: o.gore, demo, midnight_ms: midnight_ms(now_ms), zone_ms: zone_s * 1000 }
+        ui: Ui { gore: o.gore, demo, midnight_ms: midnight_ms(now_ms), zone_ms: zone_s * 1000 }
         engine: Engine.new(move pricing, now_ms), feed: move feed
     }
 }
 
 /// Brings the engine up to `now_ms`, working for about `budget_ns`.
-pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
+pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if a.feed.demo is .Some(d) {
         let into = now_ms - d.base_ms - a.feed.demo_ms
         if into >= DEMO_MS {
@@ -62,7 +62,7 @@ pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { std.sys.Fs, 
 pub fn App.flow(a: App, cols: u64, rows: u64) -> Flow {
     let l = layout(cols, rows)
     Flow {
-        burn: a.engine.totals(a.ui.midnight_ms).burn, wound: a.ui.wound(a.engine, l), title_x: 2, title_y: 0
+        burn: a.engine.totals(a.ui.midnight_ms).pace, wound: a.ui.wound(a.engine, l), title_x: 2, title_y: 0
         border_y: l.names, floor_y: l.floor + 1, cols
     }
 }
@@ -88,22 +88,45 @@ pub fn App.take_bell(mut a: App) -> bool {
 /// Applies a key. Answers false to quit.
 pub fn App.on_key(mut a: App, code: u32, mods: u8, page: u64) -> bool {
     if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) { return false }
-    if code == 'q' { return false }
-    if code == terminal.KEY_ESCAPE { if a.ui.alerts { a.ui.alerts = false; return true }; return false }
-    if code == 'j' || code == terminal.KEY_DOWN { a.ui.move_by(a.engine, 1) }
-    else if code == 'k' || code == terminal.KEY_UP { a.ui.move_by(a.engine, -1) }
+    if code == 'q' && !a.ui.typing || code == KEY_F10 { return false }
+    if code == terminal.KEY_DOWN { a.ui.move_by(a.engine, 1) }
+    else if code == terminal.KEY_UP { a.ui.move_by(a.engine, -1) }
     else if code == terminal.KEY_PAGE_DOWN { a.ui.move_by(a.engine, page.to_i64()) }
     else if code == terminal.KEY_PAGE_UP { a.ui.move_by(a.engine, -page.to_i64()) }
-    else if code == 'g' || code == terminal.KEY_HOME { a.ui.picked = .None }
-    else if code == 's' { a.ui.sort = a.ui.sort.next() }
-    else if code == 'a' { a.ui.alerts = !a.ui.alerts }
-    else if code == 'b' { a.ui.gore = !a.ui.gore; if !a.ui.gore { a.blood = Blood {} } }
-    else if code == 'p' {
-        a.ui.plan = a.ui.plan.next()
-        // A plan's weekly window needs older logs than a day's dollars do.
-        if !(a.ui.plan is .Api) { a.feed.collector.widen(WEEK_MS) }
+    else if code == terminal.KEY_HOME { a.ui.picked = .None }
+    else if a.ui.typing { a.type_key(code) }
+    else if code == terminal.KEY_ESCAPE {
+        if !(a.ui.panel is .Inspector) { a.ui.panel = .Inspector } else if a.ui.filter.len() > 0 { a.ui.filter = "" } else { return false }
     }
+    else if code == 'j' { a.ui.move_by(a.engine, 1) }
+    else if code == 'k' { a.ui.move_by(a.engine, -1) }
+    else if code == 'g' { a.ui.picked = .None }
+    else if code == 's' || code == KEY_F6 { a.ui.sort = a.ui.sort.next() }
+    else if code == 't' || code == KEY_F5 { a.ui.tree = !a.ui.tree }
+    else if code == '/' || code == KEY_F4 { a.ui.typing = true }
+    else if code == 'a' { a.ui.panel = if a.ui.panel is .Alerts { .Inspector } else { .Alerts } }
+    else if code == '?' || code == 'h' || code == terminal.KEY_F1 { a.ui.panel = if a.ui.panel is .Help { .Inspector } else { .Help } }
+    else if code == 'b' { a.ui.gore = !a.ui.gore; if !a.ui.gore { a.blood = Blood {} } }
     true
+}
+
+/// The keys htop has these on.
+priv const KEY_F4: u32 = terminal.KEY_F1 + 3
+priv const KEY_F5: u32 = terminal.KEY_F1 + 4
+priv const KEY_F6: u32 = terminal.KEY_F1 + 5
+priv const KEY_F10: u32 = terminal.KEY_F1 + 9
+priv const FILTER_LEN: u64 = 40
+
+priv fn App.type_key(mut a: App, code: u32) {
+    if code == terminal.KEY_ESCAPE { a.ui.typing = false; a.ui.filter = "" }
+    else if code == terminal.KEY_ENTER || code == '\r' || code == '\n' { a.ui.typing = false }
+    else if code == terminal.KEY_BACKSPACE || code == 8 || code == 127 {
+        let n = a.ui.filter.len()
+        if n > 0 { a.ui.filter = a.ui.filter[0..a.ui.filter.floor_char_boundary(n - 1)].clone() }
+    }
+    // Names of agents, projects and models are plain text; anything else is a key we don't know.
+    else if code >= ' ' && code < 127 && a.ui.filter.len() < FILTER_LEN { a.ui.filter.push(std.text.from_utf8_lossy([code.to_u8()])) }
+    a.ui.scroll = 0
 }
 
 pub fn App.on_event(mut a: App, ev: terminal.Event, cols: u64, rows: u64) -> bool {
@@ -117,7 +140,7 @@ pub fn App.on_event(mut a: App, ev: terminal.Event, cols: u64, rows: u64) -> boo
                 let y = row.to_u64()
                 if y >= l.rows && y < l.rows + l.count {
                     let i = a.ui.scroll + y - l.rows
-                    if i < a.ui.rows.len() { a.ui.picked = .Some(a.engine.sessions[a.ui.rows[i]].key) }
+                    if i < a.ui.rows.len() { a.ui.picked = .Some(pick_of(a.engine, a.ui.rows[i])) }
                 }
             }
             true
@@ -126,9 +149,14 @@ pub fn App.on_event(mut a: App, ev: terminal.Event, cols: u64, rows: u64) -> boo
     }
 }
 
-/// 25 frames a second while blood moves, four without it.
+/// 25 frames a second while blood falls, ten while only the title drips, four without any.
 priv const FRAME_NS: u64 = 40_000_000
+priv const DRIP_FRAME_NS: u64 = 100_000_000
 priv const CALM_FRAME_NS: u64 = 250_000_000
+/// How often the logs are looked at, however often the screen is drawn.
+priv const LOOK_NS: u64 = 200_000_000
+
+priv fn App.frame_ns(a: App) -> u64 { if !a.ui.gore { CALM_FRAME_NS } else if a.blood.is_falling() { FRAME_NS } else { DRIP_FRAME_NS } }
 
 priv fn draw(mut rt: tui.Runtime<u8>, mut a: App, now_ns: u64) {
     let _ = rt.render_with_canvas(now_ns, |mut v| { v.col(.fill()) { v => v.canvas("bloodlet") } }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
@@ -153,6 +181,7 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { std.sys.Fs, std.sys.Clock,
     let events: Vec<terminal.Event> = Vec.with_capacity(32)
     let last = host.now()
     let next = last
+    let look = last
     // The first frame goes out before any log is opened, so the screen is never blank.
     let first = true
     loop {
@@ -160,7 +189,11 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { std.sys.Fs, std.sys.Clock,
         if rt.modes.want != 0 { if !host.apply(mut rt.modes) { break } }
         let now = host.now()
         if now >= next {
-            if !first || a.feed.demo is .Some(_) { a.advance(wall_ms(), if a.more { 25_000_000 } else { 5_000_000 }) }
+            let demo = a.feed.demo is .Some(_)
+            if demo || (!first && (a.more || now >= look)) {
+                a.advance(wall_ms(), if a.more { 25_000_000 } else { 5_000_000 })
+                look = now + LOOK_NS
+            }
             let dt = std.num.min((now - last).to_f64() / 1_000_000_000.0, 0.1)
             last = now
             let cols = rt.cols.to_u64()
@@ -172,7 +205,7 @@ pub fn run_tui(o: Options, move a: App) -> u8 needs { std.sys.Fs, std.sys.Clock,
             draw(mut rt, mut a, now)
             if !rt.flush(mut host) { break }
             if a.take_bell() && !o.silent { if !host.write("\x07") { break } }
-            next = if first || a.more { now } else { now + (if a.ui.gore { FRAME_NS } else { CALM_FRAME_NS }) }
+            next = if first || a.more { now } else { now + a.frame_ns() }
             first = false
         }
         let kd = rt.keys.deadline

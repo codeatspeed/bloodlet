@@ -19,7 +19,7 @@ priv fn opencode_of(e: Engine) -> Session {
 
 test "demo: four sessions, and OpenCode idles at four cents a minute" {
     let e = demo_at(0)
-    assert e.visible(.Burn).len() == 4
+    assert e.visible(.Burn, "").len() == 4
     let o = opencode_of(e)
     let burn = o.burn(e.now_ms)
     assert burn > 0.0399 && burn < 0.0401
@@ -35,7 +35,7 @@ test "demo: at second five OpenCode burns $1.85 a minute in a REPEAT_FAIL loop, 
     let burn = o.burn(e.now_ms)
     assert burn > 1.8499 && burn < 1.8501
     assert e.bells == 1
-    assert e.sessions[e.visible(.Burn)[0]].agent is .OpenCode
+    assert e.sessions[e.visible(.Burn, "")[0]].agent is .OpenCode
 }
 
 test "demo: the loop holds its rate and its cost climbs to the end" {
@@ -47,4 +47,17 @@ test "demo: the loop holds its rate and its cost climbs to the end" {
     let wasted = o.wasted()
     assert wasted > 4.16 && wasted < 4.17
     assert e.totals(0).alerts == 1 && e.bells == 1
+}
+
+test "demo: money billed is OpenCode's alone, and the plans keep their own percentages" {
+    let e = demo_at(5_000)
+    let t = e.totals(0)
+    assert t.has_key && t.billed > 0.0 && t.billed_wasted > 0.0 && t.rated_wasted == 0.0
+    let m = e.meters(0)
+    assert m.len() == 4
+    assert m[0].billing is .Subscription && m[1].billing is .ApiKey && m[2].billing is .Subscription && m[3].billing is .Unknown
+    assert m[1].today == t.billed
+    let .Some(five) = m[0].quota.five else { assert false; return }
+    assert five.reported && five.pct >= 58.0 && five.pct < 60.0
+    assert m[3].quota.five is .None
 }

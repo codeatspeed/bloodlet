@@ -1,0 +1,115 @@
+/// Finds its way through a long JSON line without decoding it. Logs are mostly text we have no use
+/// for, so this only notes where each member starts and ends; the few that matter are then read
+/// properly by `std.json`.
+namespace bloodlet
+
+/// Where one member of an object, or one element of an array, lies in the line. For a string,
+/// `from..to` includes its quotes.
+@derive(Copy)
+pub struct Member { key_from: u64 = 0, key_to: u64 = 0, from: u64, to: u64 }
+
+/// Just past the string whose opening quote is at `at`, or `b.len()` when it never closes. Looks
+/// for quotes only: escapes are everywhere in logged text, escaped quotes less so.
+pub fn string_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), '"')
+        if i >= b.len() { break }
+        // An odd number of backslashes before it means the quote is part of the text.
+        let k = i
+        while k > at + 1 && b[k - 1] == '\\' { k -= 1 }
+        i += 1
+        if (i - 1 - k) % 2 == 0 { return i }
+    }
+    b.len()
+}
+
+/// Just past the value that starts at `at`, or `b.len()` when it is cut short.
+pub fn value_end(b: [u8], at: u64) -> u64 {
+    if at >= b.len() { return b.len() }
+    if b[at] == '"' { return string_end(b, at) }
+    let depth: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = string_end(b, i); continue }
+        if c == '{' || c == '[' { depth += 1 }
+        else if c == '}' || c == ']' {
+            // A bare number or word ends where its container does.
+            if depth == 0 { return i }
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } else if c == ',' && depth == 0 { return i }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn past_space(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+    i
+}
+
+/// A walk over the members of one object or array. It holds places, not the line itself, so the
+/// members it answers can be kept while it goes on.
+@derive(Copy)
+pub struct Walk { at: u64, object: bool, begun: bool = false }
+
+/// Starts at the bracket at `from`. Anything but an object or an array has no members.
+pub fn Walk.new(b: [u8], from: u64) -> Walk {
+    let i = past_space(b, from)
+    if i < b.len() && (b[i] == '{' || b[i] == '[') { Walk { at: i, object: b[i] == '{' } } else { Walk { at: b.len(), object: false } }
+}
+
+/// The next member; `None` at the end, or where the line is cut short.
+pub fn Walk.next(mut w: Walk, b: [u8]) -> Option<Member> {
+    let i = if w.begun { past_space(b, w.at) } else { w.at }
+    if i >= b.len() || (w.begun && b[i] != ',') { return .None }
+    w.begun = true
+    i = past_space(b, i + 1)
+    let m = Member { from: 0, to: 0 }
+    if w.object {
+        if i >= b.len() || b[i] != '"' { return .None }
+        let key_end = string_end(b, i)
+        m = Member { key_from: i + 1, key_to: key_end - 1, ..m }
+        i = past_space(b, key_end)
+        if i >= b.len() || b[i] != ':' { return .None }
+        i = past_space(b, i + 1)
+    }
+    if i >= b.len() || b[i] == ']' || b[i] == '}' { return .None }
+    let to = value_end(b, i)
+    // What runs to the very end of the line has lost its closing bracket.
+    if to >= b.len() { return .None }
+    w.at = to
+    .Some(Member { from: i, to, ..m })
+}
+
+/// Whether there is a member at all.
+pub fn Walk.any(w: Walk, b: [u8]) -> bool { let c = w; c.next(b) is .Some(_) }
+
+pub fn Member.is(m: Member, b: [u8], name: [u8]) -> bool { m.key_to - m.key_from == name.len() && std.bytes.starts_with(b[m.key_from..m.key_to], name) }
+
+pub fn Member.value(m: Member, b: [u8]) -> [u8] { b[m.from..m.to] }
+
+/// The inside of a string value, escapes and all; empty for anything else.
+pub fn Member.text(m: Member, b: [u8]) -> [u8] { if m.to - m.from >= 2 && b[m.from] == '"' { b[m.from + 1..m.to - 1] } else { b[m.from..m.from] } }
+
+/// The same as text, its escapes undone.
+pub fn Member.str(m: Member, b: [u8]) -> str {
+    let raw = m.text(b)
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') >= raw.len() { return std.text.from_utf8_lossy(raw) }
+    try { std.json.Cursor.new(m.value(b)).as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn Member.is_true(m: Member, b: [u8]) -> bool { m.to - m.from == 4 && b[m.from] == 't' }
+
+/// A whole number, or 0 for anything else.
+pub fn Member.count(m: Member, b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in m.from..std.num.min(m.to, m.from + 18) {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = n * 10 + (b[i] - '0').to_u64()
+    }
+    n
+}

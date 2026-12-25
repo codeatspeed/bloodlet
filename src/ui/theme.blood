@@ -61,8 +61,21 @@ pub fn money(x: f64) -> str {
     "$$${std.text.fmt_f64_fixed(x, if x >= 1000.0 { 0 } else { 2 })}"
 }
 
-/// Money as the plan calls for: real dollars, or what they would be at API prices.
-pub fn spend_text(x: f64, plan: Plan) -> str { if plan is .Api { money(x) } else { "~${money(x)} eq" } }
+/// A session's money: a bill in dollars, or with a tilde what it would be at API prices.
+pub fn spend_text(x: f64, billing: Billing) -> str { if billing is .ApiKey { money(x) } else { "~${money(x)}" } }
+
+/// What is being wasted, the two kinds of money apart.
+pub fn waste_text(t: Totals) -> str {
+    if t.rated_wasted <= 0.0 { "${money(t.billed_wasted)} wasted" }
+    else if t.billed_wasted <= 0.0 { "~${money(t.rated_wasted)} wasted" }
+    else { "${money(t.billed_wasted)} billed, ~${money(t.rated_wasted)} of plans wasted" }
+}
+
+/// `2h 14m`, `3d 4h`, `9m`.
+pub fn span_text(ms: i64) -> str {
+    let m = std.num.max(ms, 0) / 60_000
+    if m >= 2880 { "${m / 1440}d ${m % 1440 / 60}h" } else if m >= 60 { "${m / 60}h ${m % 60}m" } else { "${m}m" }
+}
 
 /// `950`, `12.4k`, `3.1M`.
 pub fn compact(n: u64) -> str {

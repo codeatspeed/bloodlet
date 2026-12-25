@@ -1,14 +1,14 @@
 namespace bloodlet
 
 
-priv fn demo_app(real_ms: i64, gore: bool, plan: Plan) -> App {
+priv fn demo_app(real_ms: i64, gore: bool) -> App {
     let feed = Feed.demo(BASE)
     let e = Engine.new(Pricing.new(), BASE)
     let d = Demo.new(BASE)
     let t: i64 = 0
     while t < real_ms { d.play(mut e, t); t += 100 }
     d.play(mut e, real_ms)
-    App { ui: Ui { plan, gore, demo: true }, engine: move e, feed: move feed }
+    App { ui: Ui { gore, demo: true }, engine: move e, feed: move feed }
 }
 
 /// Runs the blood for `seconds` on a screen of this size.
@@ -33,7 +33,7 @@ priv fn screen(g: terminal.Grid) -> str {
 test "blood never changes a character, its colour or its weight: at most it stains the ground" {
     for size in [(120u64, 36u64), (80u64, 24u64), (200u64, 60u64), (60u64, 15u64)] {
         let (cols, rows) = size
-        let a = demo_app(9_000, true, .Api)
+        let a = demo_app(9_000, true)
         bleed(mut a, cols, rows, 6)
         let glow = a.blood.pulse()
         let clean = terminal.new_grid(cols, rows)
@@ -59,7 +59,7 @@ test "blood never changes a character, its colour or its weight: at most it stai
 }
 
 test "--no-gore draws no blood at all, and nothing but greys" {
-    let a = demo_app(9_000, false, .Api)
+    let a = demo_app(9_000, false)
     a.ui.refresh(a.engine, 10)
     let plain = terminal.new_grid(120, 36)
     paint_dashboard(mut plain, a.ui, a.engine, a.blood.pulse())
@@ -79,7 +79,7 @@ test "--no-gore draws no blood at all, and nothing but greys" {
 }
 
 test "b switches the blood off and on at once" {
-    let a = demo_app(9_000, true, .Api)
+    let a = demo_app(9_000, true)
     bleed(mut a, 120, 36, 3)
     assert is_moving(a.blood)
     assert a.on_key('b', 0, 10)
@@ -123,11 +123,11 @@ test "blood follows the burn: a drip when idle, drops when active, a flood on a 
 }
 
 test "the dashboard says what the spec asks, at a glance" {
-    let a = demo_app(5_000, true, .Api)
+    let a = demo_app(5_000, true)
     let g = terminal.new_grid(120, 36)
     a.paint(mut g)
     let s = screen(g)
-    for want in ["1 HEMORRHAGE ALERT", "TODAY", "CACHE", "AGENT", "PROJECT", "MODEL", "STATUS", "TURNS", "CACHE %", "BURN/MIN", "TOTAL", "LOOP!", "$$1.85", "TOKEN BREAKDOWN", "Cache Read", "Tool Bloat", "LIVE TOOL FEED", "npm test -- webhooks/retry", "[j/k] Select · [s] Sort · [a] Alerts · [b] Toggle Blood · [p] Plan Mode · [q] Quit"] {
+    for want in ["1 HEMORRHAGE ALERT", "wasted", "AGENT", "PROJECT", "MODEL", "STATUS", "TURNS", "CACHE %", "BURN/MIN", "TOTAL", "LOOP!", "$$1.85", "TOKEN BREAKDOWN", "Cache Read", "Tool Bloat", "LIVE TOOL FEED", "npm test -- webhooks/retry", "[/] Filter · [t] Tree · [s] Sort · [a] Alerts · [b] Blood · [?] Help · [q] Quit"] {
         assert s.contains(want)
     }
     let lines = s.lines()
@@ -135,16 +135,82 @@ test "the dashboard says what the spec asks, at a glance" {
     assert lines[6].contains("opencode") && lines[6].contains("LOOP!")
 }
 
-test "plan mode shows equivalents and a quota gauge" {
-    let a = demo_app(5_000, true, .Max)
-    let g = terminal.new_grid(120, 36)
+/// A line of the screen.
+priv fn line_of(s: str, y: u64) -> str { s.lines()[y].clone() }
+
+test "each agent has a meter in its own money: quota for a plan, dollars for a key" {
+    let a = demo_app(5_000, true)
+    let g = terminal.new_grid(140, 36)
     a.paint(mut g)
     let s = screen(g)
-    assert s.contains(" eq") && s.contains("5h ") && s.contains("7d ") && s.contains("est.")
+    let claude = line_of(s, 0)
+    assert claude.contains("claude") && claude.contains("max 5x") && claude.contains("5h ") && claude.contains("7d ") && claude.contains("58%") && claude.contains("resets 2h 1")
+    assert !claude.contains("$$")
+    let opencode = line_of(s, 1)
+    assert opencode.contains("api key") && opencode.contains("today") && opencode.contains("$$1.85/min") && !opencode.contains("~")
+    assert line_of(s, 2).contains("plus") && line_of(s, 2).contains("74%")
+    // Nobody says how Antigravity pays, so neither do we.
+    assert line_of(s, 3).contains("unknown") && line_of(s, 3).contains("~$$")
+    // Figures survive where bars don't fit.
+    for cols in [80u64, 100, 120] {
+        let n = terminal.new_grid(cols, 30)
+        a.paint(mut n)
+        assert line_of(screen(n), 0).contains("58%")
+    }
+    let small = terminal.new_grid(70, 20)
+    a.paint(mut small)
+    assert line_of(screen(small), 1).contains("claude 58% of 5h")
 }
 
-test "keys: select, sort, alerts, plan, quit" {
-    let a = demo_app(5_000, true, .Api)
+test "the tree lists subagents under their session, and picking one survives a sort" {
+    let a = demo_app(9_000, false)
+    let g = terminal.new_grid(140, 40)
+    a.paint(mut g)
+    assert !screen(g).contains("Write the cart tests")
+    let flat = a.ui.rows.len()
+    a.on_key('t', 0, 10)
+    a.paint(mut g)
+    assert a.ui.rows.len() == flat + 2
+    assert screen(g).contains("├─  Find where tax is applied") && screen(g).contains("└─  Write the cart tests")
+    let at: u64 = 0
+    for i in 0..a.ui.rows.len() { if a.ui.rows[i].lane is .Some(_) { at = i } }
+    a.ui.move_by(a.engine, at.to_i64())
+    let was = pick_of(a.engine, a.ui.rows[a.ui.cursor(a.engine)])
+    assert was.lane == 2
+    a.on_key('s', 0, 10)
+    a.ui.refresh(a.engine, 10)
+    assert pick_of(a.engine, a.ui.rows[a.ui.cursor(a.engine)]) == was
+    // Folding the tree leaves the session picked.
+    a.on_key(terminal.KEY_F1 + 4, 0, 10)
+    a.ui.refresh(a.engine, 10)
+    assert a.engine.sessions[a.ui.rows[a.ui.cursor(a.engine)].session].agent is .Claude
+}
+
+priv fn type_text(mut a: App, s: str) { let b: [u8] = s; for i in 0..b.len() { a.on_key(b[i].to_u32(), 0, 10) } }
+
+test "the filter narrows as it is typed, takes every key, and lets go" {
+    let a = demo_app(9_000, false)
+    let g = terminal.new_grid(140, 40)
+    a.on_key('/', 0, 10)
+    // `q` is a letter here, not the way out.
+    assert a.on_key('q', 0, 10)
+    a.paint(mut g)
+    assert a.ui.rows.len() == 0 && screen(g).contains("Nothing matches")
+    a.on_key(terminal.KEY_BACKSPACE, 0, 10)
+    type_text(mut a, "Route codex")
+    a.paint(mut g)
+    assert a.ui.rows.len() == 1 && screen(g).contains("Filter: Route codex")
+    a.on_key(terminal.KEY_ENTER, 0, 10)
+    assert !a.ui.typing && a.ui.filter == "Route codex"
+    a.on_key('s', 0, 10)
+    assert a.ui.sort is .Total
+    assert a.on_key(terminal.KEY_ESCAPE, 0, 10)
+    assert a.ui.filter == ""
+    assert !a.on_key(terminal.KEY_ESCAPE, 0, 10)
+}
+
+test "keys: select, sort, alerts, help, quit" {
+    let a = demo_app(5_000, true)
     a.ui.refresh(a.engine, 10)
     a.on_key('j', 0, 10)
     assert a.ui.cursor(a.engine) == 1
@@ -157,20 +223,24 @@ test "keys: select, sort, alerts, plan, quit" {
     let g = terminal.new_grid(120, 36)
     a.paint(mut g)
     assert screen(g).contains("REPEAT_FAIL")
-    a.on_key('p', 0, 10)
-    assert a.ui.plan is .Pro
+    a.on_key('?', 0, 10)
+    a.paint(mut g)
+    assert screen(g).contains("billed by API key")
+    a.on_key(terminal.KEY_ESCAPE, 0, 10)
+    assert a.ui.panel is .Inspector
+    assert !a.on_key(terminal.KEY_F1 + 9, 0, 10)
     assert !a.on_key('q', 0, 10)
     assert !a.on_key('c', terminal.MOD_CTRL, 10)
 }
 
 test "any window size paints, with sessions and without" {
-    let a = demo_app(9_000, true, .Ultra)
-    let empty = App { ui: Ui { plan: .Api }, engine: Engine.new(Pricing.new(), BASE), feed: Feed.demo(BASE) }
+    let a = demo_app(9_000, true)
+    let empty = App { ui: Ui {}, engine: Engine.new(Pricing.new(), BASE), feed: Feed.demo(BASE) }
     for cols in [1u64, 8, 49, 50, 63, 77, 78, 91, 100, 131, 600] {
         for rows in [1u64, 2, 11, 12, 21, 22, 40, 90] {
             if cols >= MIN_COLS && rows >= MIN_ROWS { bleed(mut a, cols, rows, 1) }
             for alerts in [false, true] {
-                a.ui.alerts = alerts
+                a.ui.panel = if alerts { .Alerts } else { .Help }
                 let g = terminal.new_grid(cols, rows)
                 a.paint(mut g)
                 let h = terminal.new_grid(cols, rows)
@@ -183,7 +253,8 @@ test "any window size paints, with sessions and without" {
 
 test "amounts are short and exact enough" {
     assert money(14.823) == "$$14.82" && money(0.0021) == "$$0.0021" && money(0.0) == "$$0.00"
-    assert spend_text(14.82, .Max) == "~$$14.82 eq"
+    assert spend_text(14.82, .Subscription) == "~$$14.82" && spend_text(14.82, .ApiKey) == "$$14.82"
+    assert span_text(8_040_000) == "2h 14m" && span_text(540_000) == "9m" && span_text(273_600_000) == "3d 4h"
     assert compact(950) == "950" && compact(12_400) == "12.4k" && compact(999_600) == "1.0M" && compact(4_200_000) == "4.2M"
     assert clock_text(BASE, 3_600_000) == "16:00:00"
     assert braille(0b11) == 0x2809 && braille(0xFF) == 0x28FF

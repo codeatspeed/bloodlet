@@ -16,7 +16,13 @@ pub struct Alarm {
 /// One stream of turns inside a session: the main agent, or a subagent.
 pub struct Lane {
     id: u64
+    name: str = ""
+    model: str = ""
     turn_no: u64 = 0
+    input: u64 = 0
+    cache_read: u64 = 0
+    cost: f64 = 0.0
+    last_ms: i64 = 0
     tools: Vec<ToolRec> = []
     turns: Vec<TurnRec> = []
     alarm: Option<Alarm> = .None
@@ -37,6 +43,7 @@ pub struct Session {
     key: u64
     id: str
     agent: Agent
+    provider: str = ""
     project: str = ""
     model: str = ""
     turns: u64 = 0
@@ -72,12 +79,14 @@ pub struct AlertEntry {
     wasted: f64
     detail: str
     active: bool
+    billing: Billing
 }
 
 @derive(Copy, Eq)
 pub enum Status { Idle, Running, Alert }
 
-const MINUTES: u64 = 10_080
+/// Today, on the longest day a clock change makes.
+const MINUTES: u64 = 1_560
 priv const LANE_TOOLS: u64 = 64
 priv const LANE_TURNS: u64 = 64
 pub const FEED_LEN: u64 = 8
@@ -90,13 +99,14 @@ priv const PENDING_MS: i64 = 900_000
 pub const ALARM_LIVE_MS: i64 = 300_000
 pub const BURN_WINDOW_MS: i64 = 60_000
 
-/// Dollars per minute over the last week, one row per agent.
-pub struct Book { cells: Vec<f64>, head: i64 }
+/// Dollars per minute since yesterday, for one agent and one of its providers.
+pub struct BookRow { agent: Agent, provider: str, cells: Vec<f64> }
 
-pub fn Book.new() -> Book {
-    let cells: Vec<f64> = Vec.with_capacity(MINUTES * AGENTS)
-    for _ in 0..MINUTES * AGENTS { cells.push(0.0) }
-    Book { cells, head: 0 }
+pub struct Book { rows: Vec<BookRow> = [], head: i64 = 0 }
+
+pub fn Book.find(b: Book, agent: Agent, provider: str) -> Option<u64> {
+    for i in 0..b.rows.len() { if b.rows[i].agent == agent && b.rows[i].provider == provider { return .Some(i) } }
+    .None
 }
 
 /// Moves the newest minute to the one holding `now_ms`, clearing the minutes it passes.
@@ -105,36 +115,45 @@ pub fn Book.advance(mut b: Book, now_ms: i64) {
     if to <= b.head { return }
     let span = MINUTES.to_i64()
     let from = std.num.max(b.head + 1, to - span + 1)
-    if b.head > 0 {
-        for m in from..to + 1 { for a in 0..AGENTS { b.cells[a * MINUTES + (m % span).to_u64()] = 0.0 } }
-    }
+    if b.head > 0 { for r in mut b.rows { for m in from..to + 1 { r.cells[(m % span).to_u64()] = 0.0 } } }
     b.head = to
 }
 
-pub fn Book.add(mut b: Book, agent: Agent, at_ms: i64, cost: f64) {
+pub fn Book.add(mut b: Book, agent: Agent, provider: str, at_ms: i64, cost: f64) {
     let m = at_ms / 60_000
     if m > b.head { b.advance(at_ms) }
     if m <= b.head - MINUTES.to_i64() || m < 0 { return }
-    b.cells[agent.index() * MINUTES + (m % MINUTES.to_i64()).to_u64()] += cost
+    let r = b.find(agent, provider) ?? b.rows.len()
+    if r == b.rows.len() {
+        let cells: Vec<f64> = Vec.with_capacity(MINUTES)
+        for _ in 0..MINUTES { cells.push(0.0) }
+        b.rows.push(BookRow { agent, provider: provider.clone(), cells })
+    }
+    b.rows[r].cells[(m % MINUTES.to_i64()).to_u64()] += cost
 }
 
-/// What `agent` spent in the minutes from `from_ms` to `to_ms`, both included.
-pub fn Book.sum(b: Book, agent: Agent, from_ms: i64, to_ms: i64) -> f64 {
+/// What was spent in the minutes from `from_ms` to `to_ms`, both included.
+pub fn Book.sum(b: Book, row: u64, from_ms: i64, to_ms: i64) -> f64 {
     let span = MINUTES.to_i64()
     let lo = std.num.max(std.num.max(from_ms / 60_000, b.head - span + 1), 0)
     let hi = std.num.min(to_ms / 60_000, b.head)
-    let row = agent.index() * MINUTES
     let total = 0.0
-    for m in lo..hi + 1 { total += b.cells[row + (m % span).to_u64()] }
+    for m in lo..hi + 1 { total += b.rows[row].cells[(m % span).to_u64()] }
     total
 }
+
+pub fn Book.sum_of(b: Book, row: Option<u64>, from_ms: i64, to_ms: i64) -> f64 { if row is .Some(r) { b.sum(r, from_ms, to_ms) } else { 0.0 } }
 
 pub struct Engine {
     pricing: Pricing
     now_ms: i64 = 0
     sessions: Vec<Session> = []
     index: Map<u64, u64> = Map.new()
-    book: Book = Book.new()
+    book: Book = Book {}
+    /// The agents on this machine, and who pays for each.
+    accounts: Vec<Account> = []
+    /// Each model's row in the price list, looked up once: -1 for none.
+    rates: Map<str, i64> = Map.new()
     /// The newest report per agent, by `Agent.index`.
     quotas: Vec<QuotaReport> = []
     log: Vec<AlertEntry> = []
@@ -180,17 +199,25 @@ priv fn trim_front<T>(mut v: Vec<T>, keep: u64) {
 pub fn Engine.apply(mut e: Engine, ev: AgentEvent) {
     e.version += 1
     let i = session_at(mut e, ev)
-    let cost = if ev.kind is .Turn | .TurnMore { e.pricing.cost(ev) } else { 0.0 }
-    if cost > 0.0 { e.book.add(ev.agent, ev.timestamp_ms, cost) }
-    if ev.kind is .Turn && ev.model.len() > 0 {
-        match e.pricing.find(ev.model) {
-            .Some(r) => { if e.pricing.rows[r].guess { e.sessions[i].guessed = true } }
-            .None => { if !is_free(ev.model) && ev.reported_cost <= 0.0 { e.sessions[i].unpriced = true } }
-        }
+    let cost = 0.0
+    if ev.kind is .Turn | .TurnMore {
+        let r = rate_of(mut e, ev.model)
+        cost = if ev.reported_cost > 0.0 || r < 0 { ev.reported_cost } else { e.pricing.rows[r.to_u64()].cost(ev) }
+        if r < 0 { if !is_free(ev.model) && ev.model.len() > 0 && ev.reported_cost <= 0.0 { e.sessions[i].unpriced = true } }
+        else if e.pricing.rows[r.to_u64()].guess && ev.reported_cost <= 0.0 { e.sessions[i].guessed = true }
+        e.book.add(ev.agent, ev.provider, ev.timestamp_ms, cost)
+        if e.sessions[i].provider != ev.provider { e.sessions[i].provider = ev.provider.clone() }
     }
     let li = lane_at(mut e.sessions[i], ev.lane)
     record(mut e.sessions[i], li, ev, cost, e.now_ms)
     if ev.kind is .Result | .Turn { judge(mut e, i, li) }
+}
+
+priv fn rate_of(mut e: Engine, model: str) -> i64 {
+    if e.rates.get_cloned_str(model) is .Some(r) { return r }
+    let r: i64 = if e.pricing.find(model) is .Some(i) { i.to_i64() } else { -1 }
+    e.rates.insert(model.clone(), r)
+    r
 }
 
 priv fn is_free(model: str) -> bool { model.ends_with("-free") || model.ends_with(":free") || model.starts_with("<") }
@@ -200,6 +227,9 @@ priv fn record(mut s: Session, li: u64, ev: AgentEvent, cost: f64, now_ms: i64) 
     if ev.model.len() > 0 && (ev.lane == 0 || s.model.len() == 0) && s.model != ev.model { s.model = ev.model.clone() }
     if ev.timestamp_ms > s.last_ms { s.last_ms = ev.timestamp_ms }
     if ev.timestamp_ms < s.first_ms { s.first_ms = ev.timestamp_ms }
+    if ev.timestamp_ms > s.lanes[li].last_ms { s.lanes[li].last_ms = ev.timestamp_ms }
+    if ev.lane_name.len() > 0 && s.lanes[li].name.len() == 0 { s.lanes[li].name = ev.lane_name.clone() }
+    if ev.model.len() > 0 && s.lanes[li].model != ev.model { s.lanes[li].model = ev.model.clone() }
     match ev.kind {
         .Turn | .TurnMore => {
             let input = ev.tokens_in + ev.cache_read + ev.cache_write
@@ -208,6 +238,9 @@ priv fn record(mut s: Session, li: u64, ev: AgentEvent, cost: f64, now_ms: i64) 
             s.cache_read += ev.cache_read
             s.cache_write += ev.cache_write
             s.cost += cost
+            s.lanes[li].cost += cost
+            s.lanes[li].input += input
+            s.lanes[li].cache_read += ev.cache_read
             let fresh = ev.kind is .Turn
             if fresh { s.turns += 1; s.lanes[li].turn_no += 1 }
             let t = TurnRec { no: s.lanes[li].turn_no, at_ms: ev.timestamp_ms, cost, input, cache_read: ev.cache_read }
@@ -310,7 +343,7 @@ priv fn settle(mut e: Engine, i: u64, move was: Option<Alarm>, found: Option<Fin
     let s_at = e.sessions[i].last_ms
     e.log.push(AlertEntry {
         id, session: e.sessions[i].key, agent: e.sessions[i].agent, project: e.sessions[i].project.clone()
-        kind: f.kind, at_ms: s_at, wasted, detail: f.detail.clone(), active: true
+        kind: f.kind, at_ms: s_at, wasted, detail: f.detail.clone(), active: true, billing: e.billing_of(e.sessions[i])
     })
     trim_front(mut e.log, LOG_LEN)
     if s_at > e.now_ms - ALARM_LIVE_MS { e.bells += 1 }
@@ -355,6 +388,10 @@ pub fn Engine.report_quota(mut e: Engine, q: QuotaReport) {
 pub fn Engine.take(mut e: Engine, mut sink: Sink) {
     for ev in sink.events { e.apply(ev) }
     for q in sink.quotas { e.report_quota(q) }
+    for a in sink.accounts { e.set_account(a) }
+    for p in sink.plans { e.name_plan(p) }
+    sink.accounts.clear()
+    sink.plans.clear()
     sink.events.clear()
     sink.quotas.clear()
 }
@@ -370,9 +407,13 @@ pub fn Session.cache_ratio(s: Session) -> f64 {
 }
 
 /// Dollars per minute: what the last minute cost.
-pub fn Session.burn(s: Session, now_ms: i64) -> f64 {
+pub fn Session.burn(s: Session, now_ms: i64) -> f64 { burn_of(s.recent.view_of(), now_ms) }
+
+pub fn Lane.burn(l: Lane, now_ms: i64) -> f64 { burn_of(l.turns.view_of(), now_ms) }
+
+priv fn burn_of(turns: [TurnRec], now_ms: i64) -> f64 {
     let sum = 0.0
-    for t in s.recent { if t.at_ms > now_ms - BURN_WINDOW_MS && t.at_ms <= now_ms { sum += t.cost } }
+    for t in turns { if t.at_ms > now_ms - BURN_WINDOW_MS && t.at_ms <= now_ms { sum += t.cost } }
     sum
 }
 
@@ -414,20 +455,44 @@ pub fn Session.status_label(s: Session, now_ms: i64) -> str {
     if s.is_active(now_ms) { "running" } else { "idle" }
 }
 
-/// The figures of the top bar.
+/// How a subagent is doing, in one word.
+pub fn Session.lane_label(s: Session, li: u64, now_ms: i64) -> str {
+    let l = s.lanes[li]
+    if now_ms - l.last_ms <= ALARM_LIVE_MS { if l.alarm is .Some(a) { return a.kind.badge() } }
+    if now_ms - l.last_ms < ACTIVE_MS { "running" } else { "idle" }
+}
+
+/// The figures that hold for the whole machine. Money comes in two kinds that are never added:
+/// `billed` is what API keys pay, `rated` is what everything else would cost at API prices.
 @derive(Copy)
-pub struct Totals { today: f64, burn: f64, cache: f64, active: u64, sessions: u64, alerts: u64, wasted: f64 }
+pub struct Totals {
+    billed: f64 = 0.0
+    billed_wasted: f64 = 0.0
+    rated_wasted: f64 = 0.0
+    /// Some agent pays by the token.
+    has_key: bool = false
+    /// Dollars a minute of either kind, for how hard to bleed.
+    pace: f64 = 0.0
+    cache: f64 = 0.0
+    active: u64 = 0
+    sessions: u64 = 0
+    alerts: u64 = 0
+}
 
 /// `midnight_ms` is when today began where the user is.
 pub fn Engine.totals(e: Engine, midnight_ms: i64) -> Totals {
-    let t = Totals { today: 0.0, burn: 0.0, cache: 0.0, active: 0, sessions: e.sessions.len(), alerts: 0, wasted: 0.0 }
-    for a in [Agent.Claude, Agent.OpenCode, Agent.Codex, Agent.Antigravity] { t.today += e.book.sum(a, midnight_ms, e.now_ms) }
+    let t = Totals { sessions: e.sessions.len() }
+    for a in e.accounts { if a.billing is .ApiKey { t.has_key = true } }
+    for r in 0..e.book.rows.len() { if e.billing(e.book.rows[r].agent, e.book.rows[r].provider) is .ApiKey { t.billed += e.book.sum(r, midnight_ms, e.now_ms) } }
     let read: u64 = 0
     let all: u64 = 0
     for s in e.sessions {
-        t.burn += s.burn(e.now_ms)
+        t.pace += s.burn(e.now_ms)
         if s.is_active(e.now_ms) { t.active += 1 }
-        if s.alert(e.now_ms) is .Some(_) { t.alerts += 1; t.wasted += s.wasted() }
+        if s.alert(e.now_ms) is .Some(_) {
+            t.alerts += 1
+            if e.billing_of(s) is .ApiKey { t.billed_wasted += s.wasted() } else { t.rated_wasted += s.wasted() }
+        }
         read += s.cache_read
         all += s.input_tokens()
     }

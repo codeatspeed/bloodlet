@@ -1,0 +1,226 @@
+/// Who pays for each agent: a subscription, or an API key by the token. Found out from the agents'
+/// own settings, by the kind of sign-in and the name of the plan. Keys and tokens sit in some of
+/// the same files; nothing here keeps, prints or passes on one.
+namespace bloodlet
+
+@derive(Copy, Eq)
+pub enum Billing {
+    /// Nothing on this machine says.
+    Unknown
+    Subscription
+    ApiKey
+}
+
+/// The name `--json` uses.
+pub fn Billing.code(b: Billing) -> str { match b { .Unknown => "unknown", .Subscription => "subscription", .ApiKey => "api_key" } }
+
+pub struct Account {
+    agent: Agent
+    /// OpenCode signs in to each provider separately; for the others this is empty.
+    provider: str = ""
+    billing: Billing = .Unknown
+    /// `pro`, `max 5x`, `plus`; empty when the plan has no name we know.
+    plan: str = ""
+    /// When a log line named the plan, for the newest to win.
+    named_ms: i64 = 0
+}
+
+/// A plan as its provider's log lines name it.
+pub struct PlanSeen { agent: Agent, plan: str, at_ms: i64 }
+
+priv fn is_set(b: [u8], m: Member) -> bool { !(b[m.from] == 'n') && m.to - m.from > 2 }
+
+priv fn is_api_name(b: [u8], m: Member) -> bool {
+    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] { if m.is(b, k) { return is_set(b, m) } }
+    false
+}
+
+/// Whether Claude Code's `settings.json` has it pay by key: a key helper, a key in its
+/// environment, or a cloud provider.
+pub fn claude_uses_key(b: [u8]) -> bool {
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "apiKeyHelper") && is_set(b, f) { return true }
+        if f.is(b, "env") {
+            let e = Walk.new(b, f.from)
+            while e.next(b) is .Some(v) { if is_api_name(b, v) { return true } }
+        }
+    }
+    false
+}
+
+/// Claude Code's `~/.claude.json`. `key_in_env`: ANTHROPIC_API_KEY is set where we run; Claude Code
+/// uses such a key only once the user has approved it.
+pub fn claude_account(b: [u8], key_in_env: bool) -> Account {
+    let a = Account { agent: .Claude }
+    let tier = ""
+    let kind = ""
+    let approved = false
+    let console = false
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "oauthAccount") {
+            let o = Walk.new(b, f.from)
+            while o.next(b) is .Some(v) {
+                if v.is(b, "organizationType") { kind = v.str(b) }
+                else if v.is(b, "organizationRateLimitTier") { tier = v.str(b) }
+            }
+        } else if f.is(b, "primaryApiKey") { console = is_set(b, f) }
+        else if f.is(b, "customApiKeyResponses") {
+            let c = Walk.new(b, f.from)
+            while c.next(b) is .Some(v) { if v.is(b, "approved") { approved = Walk.new(b, v.from).any(b) } }
+        }
+    }
+    if key_in_env && approved { a.billing = .ApiKey; return a }
+    if kind.starts_with("claude_") {
+        a.billing = .Subscription
+        a.plan = kind[7..kind.len()].clone()
+        for x in ["5x", "20x"] { if tier.ends_with(x) { a.plan = "${a.plan} $x" } }
+        return a
+    }
+    if console { a.billing = .ApiKey }
+    a
+}
+
+/// Codex's `auth.json`: only how it signed in, and whether there is a key at all.
+pub fn codex_account(b: [u8]) -> Account {
+    let a = Account { agent: .Codex }
+    let has_key = false
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "auth_mode") {
+            let mode = f.str(b)
+            if mode == "chatgpt" { a.billing = .Subscription; return a }
+            if mode == "apikey" || mode == "api_key" { a.billing = .ApiKey; return a }
+        } else if f.is(b, "tokens") { if is_set(b, f) { a.billing = .Subscription } }
+        else if f.is(b, "OPENAI_API_KEY") { has_key = is_set(b, f) }
+    }
+    if a.billing is .Unknown && has_key { a.billing = .ApiKey }
+    a
+}
+
+/// OpenCode's `auth.json`: one entry per provider, each with the type of its sign-in.
+pub fn opencode_accounts(b: [u8]) -> Vec<Account> {
+    let out: Vec<Account> = []
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        let a = Account { agent: .OpenCode, provider: std.text.from_utf8_lossy(b[f.key_from..f.key_to]) }
+        let c = Walk.new(b, f.from)
+        while c.next(b) is .Some(v) {
+            if !v.is(b, "type") { continue }
+            let kind = v.str(b)
+            if kind == "oauth" { a.billing = .Subscription } else if kind == "api" || kind == "wellknown" { a.billing = .ApiKey }
+        }
+        out.push(move a)
+    }
+    out
+}
+
+/// The variable an API key for one of OpenCode's providers is usually in.
+pub fn provider_key_name(provider: str) -> str {
+    match provider {
+        "google" => "GEMINI_API_KEY"
+        _ => "${std.text.ascii_upper_str(provider.replace("-", "_"))}_API_KEY"
+    }
+}
+
+// ── what the engine knows ───────────────────────────────────────────────────────────────────
+
+/// Notes that an agent is on this machine, and who pays for it.
+pub fn Engine.set_account(mut e: Engine, a: Account) {
+    e.version += 1
+    for i in 0..e.accounts.len() {
+        if e.accounts[i].agent != a.agent || e.accounts[i].provider != a.provider { continue }
+        // A plan's name can come from the logs; the settings that say it is a plan may not have it.
+        if a.billing == e.accounts[i].billing && a.plan.len() == 0 { return }
+        e.accounts[i] = a.clone()
+        return
+    }
+    e.accounts.push(a.clone())
+}
+
+/// A log line naming the plan is proof of one, unless the settings now say otherwise.
+pub fn Engine.name_plan(mut e: Engine, p: PlanSeen) {
+    for a in mut e.accounts {
+        if a.agent != p.agent { continue }
+        if a.billing is .ApiKey || p.at_ms < a.named_ms { return }
+        a.billing = .Subscription
+        a.plan = p.plan.clone()
+        a.named_ms = p.at_ms
+        return
+    }
+    e.accounts.push(Account { agent: p.agent, billing: .Subscription, plan: p.plan.clone(), named_ms: p.at_ms })
+}
+
+pub fn Engine.billing(e: Engine, agent: Agent, provider: str) -> Billing {
+    for a in e.accounts { if a.agent == agent && a.provider == provider { return a.billing } }
+    .Unknown
+}
+
+pub fn Engine.billing_of(e: Engine, s: Session) -> Billing { e.billing(s.agent, s.provider) }
+
+/// One agent's line at the top of the screen.
+pub struct Meter {
+    agent: Agent
+    provider: str
+    billing: Billing
+    plan: str
+    /// Spent since midnight, and in the last minute, at API prices: a bill if `billing` is
+    /// `ApiKey`, a yardstick otherwise.
+    today: f64
+    burn: f64
+    sessions: u64
+    active: u64
+    quota: Quota
+}
+
+/// `opencode`, or `opencode/openai` when more than one provider is in use.
+pub fn Meter.label(m: Meter, many: bool) -> str { if many && m.provider.len() > 0 { "${m.agent.label()}/${m.provider}" } else { m.agent.label() } }
+
+/// One meter per agent on this machine, and per provider for OpenCode. Subscriptions and API
+/// keys are never added together, so there is no grand total anywhere.
+pub fn Engine.meters(e: Engine, midnight_ms: i64) -> Vec<Meter> {
+    let out: Vec<Meter> = []
+    for agent in ALL_AGENTS {
+        let from = out.len()
+        for r in 0..e.book.rows.len() {
+            if e.book.rows[r].agent != agent { continue }
+            out.push(meter(e, agent, e.book.rows[r].provider, e.book.sum(r, midnight_ms, e.now_ms)))
+        }
+        for s in e.sessions {
+            if s.agent != agent { continue }
+            for k in from..out.len() {
+                if out[k].provider != s.provider { continue }
+                out[k].sessions += 1
+                out[k].burn += s.burn(e.now_ms)
+                if s.is_active(e.now_ms) { out[k].active += 1 }
+            }
+        }
+        if out.len() > from { continue }
+        // Installed, and quiet so far. OpenCode's providers get their own line once used.
+        let there: u64 = 0
+        let billing: Billing = .Unknown
+        let same = true
+        let plan = ""
+        for a in e.accounts {
+            if a.agent != agent { continue }
+            if a.provider.len() == 0 && agent is .OpenCode { there += 1; continue }
+            if plan.len() == 0 { plan = a.plan.clone() }
+            if billing is .Unknown { billing = a.billing } else if billing != a.billing { same = false }
+            there += 1
+        }
+        if there == 0 { continue }
+        let m = meter(e, agent, "", 0.0)
+        m.billing = if same { billing } else { .Unknown }
+        m.plan = move plan
+        out.push(move m)
+    }
+    out
+}
+
+priv fn meter(e: Engine, agent: Agent, provider: str, today: f64) -> Meter {
+    let plan = ""
+    for a in e.accounts { if a.agent == agent && a.provider == provider { plan = a.plan.clone() } }
+    let billing = e.billing(agent, provider)
+    Meter { agent, provider: provider.clone(), billing, plan, today, burn: 0.0, sessions: 0, active: 0, quota: if billing is .Subscription { e.quota(agent) } else { Quota {} } }
+}

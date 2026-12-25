@@ -18,13 +18,21 @@ priv fn rank(s: Session, sort: SortKey, now_ms: i64) -> f64 {
     }
 }
 
+/// Whether every word of `filter` is somewhere in the session's agent, project, model or id.
+pub fn Session.matches(s: Session, filter: str) -> bool {
+    if filter.len() == 0 { return true }
+    let all = std.text.ascii_lower_str("${s.agent.label()} ${s.provider} ${s.project} ${s.model} ${s.id}")
+    for word in std.text.ascii_lower_str(filter).split(" ") { if !all.contains(word) { return false } }
+    true
+}
+
 /// The sessions of the last day, as indexes into `e.sessions`, the highest `sort` first and the
 /// latest first among equals.
-pub fn Engine.visible(e: Engine, sort: SortKey) -> Vec<u64> {
+pub fn Engine.visible(e: Engine, sort: SortKey, filter: str) -> Vec<u64> {
     let keys: Vec<(f64, i64, u64)> = []
     for i in 0..e.sessions.len() {
         let s = e.sessions[i]
-        if s.last_ms < e.now_ms - DAY_MS || (s.turns == 0 && s.feed.len() == 0) { continue }
+        if s.last_ms < e.now_ms - DAY_MS || (s.turns == 0 && s.feed.len() == 0) || !s.matches(filter) { continue }
         keys.push((rank(s, sort, e.now_ms), s.last_ms, i))
     }
     keys.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { b.1.cmp(a.1) } }
@@ -52,16 +60,70 @@ priv fn put_text(mut o: std.bytes.Bytes, key: str, v: str) {
     std.json.push_str(mut o, v)
 }
 
-priv fn put_gauge(mut o: std.bytes.Bytes, key: str, g: Gauge) {
+priv fn put_gauge(mut o: std.bytes.Bytes, key: str, found: Option<Gauge>) {
     o.push_byte('"')
     o.push_str(key)
+    let .Some(g) = found else { o.push_str("\":null"); return }
     o.push_str("\":{")
     put_num(mut o, "used_pct", g.pct, 2)
-    o.push_byte(',')
-    put_num(mut o, "used_usd_eq", g.usd, 4)
     o.push_str(",\"resets_at_ms\":")
     if g.resets_ms > 0 { o.push_i64(g.resets_ms) } else { o.push_str("null") }
     o.push_str(if g.reported { ",\"source\":\"provider\"}" } else { ",\"source\":\"estimate\"}" })
+}
+
+/// One agent, or one provider of OpenCode. `amounts` says what its dollars are.
+priv fn put_meter(mut o: std.bytes.Bytes, m: Meter) {
+    o.push_byte('{')
+    put_text(mut o, "agent", m.agent.label())
+    o.push_byte(',')
+    put_text(mut o, "provider", m.provider)
+    o.push_byte(',')
+    put_text(mut o, "billing", m.billing.code())
+    o.push_byte(',')
+    put_text(mut o, "plan", m.plan)
+    o.push_byte(',')
+    put_text(mut o, "amounts", if m.billing is .ApiKey { "billed" } else { "at_api_prices" })
+    o.push_byte(',')
+    put_num(mut o, "today_usd", m.today, 6)
+    o.push_byte(',')
+    put_num(mut o, "burn_usd_per_min", m.burn, 6)
+    o.push_byte(',')
+    put_int(mut o, "sessions", m.sessions.to_i64())
+    o.push_byte(',')
+    put_int(mut o, "active_sessions", m.active.to_i64())
+    o.push_str(",\"quota\":")
+    if m.quota.five is .None && m.quota.week is .None { o.push_str("null}"); return }
+    o.push_byte('{')
+    put_gauge(mut o, "five_hour", m.quota.five)
+    o.push_byte(',')
+    put_gauge(mut o, "seven_day", m.quota.week)
+    o.push_str("}}")
+}
+
+/// A session's subagents, comma separated.
+priv fn put_lanes(mut o: std.bytes.Bytes, s: Session, now_ms: i64) {
+    let first = true
+    for li in 0..s.lanes.len() {
+        let l = s.lanes[li]
+        if l.id == 0 { continue }
+        if !first { o.push_byte(',') }
+        first = false
+        o.push_byte('{')
+        put_text(mut o, "name", l.name)
+        o.push_byte(',')
+        put_text(mut o, "model", l.model)
+        o.push_byte(',')
+        put_text(mut o, "status", s.lane_label(li, now_ms))
+        o.push_byte(',')
+        put_int(mut o, "turns", l.turn_no.to_i64())
+        o.push_byte(',')
+        put_num(mut o, "burn_usd_per_min", l.burn(now_ms), 6)
+        o.push_byte(',')
+        put_num(mut o, "total_usd", l.cost, 6)
+        o.push_byte(',')
+        put_int(mut o, "last_activity_ms", l.last_ms)
+        o.push_byte('}')
+    }
 }
 
 priv fn put_alarm(mut o: std.bytes.Bytes, a: Alarm, usd_per_pct: Option<f64>) {
@@ -94,48 +156,41 @@ priv fn put_alarms(mut o: std.bytes.Bytes, s: Session, now_ms: i64, usd_per_pct:
 }
 
 /// Appends one snapshot and its newline.
-pub fn render_json(e: Engine, plan: Plan, midnight_ms: i64, loading: bool, demo: bool, mut o: std.bytes.Bytes) {
+pub fn render_json(e: Engine, midnight_ms: i64, loading: bool, demo: bool, mut o: std.bytes.Bytes) {
     let t = e.totals(midnight_ms)
-    let q = e.tightest(plan)
-    let each: Option<f64> = if plan is .Api { .None } else { .Some(q.five.usd_per_pct) }
-    o.push_str("{\"schema\":1,")
+    let meters = e.meters(midnight_ms)
+    o.push_str("{\"schema\":2,")
     put_int(mut o, "ts_ms", e.now_ms)
-    o.push_byte(',')
-    put_text(mut o, "plan", plan.label())
     o.push_str(if loading { ",\"loading\":true" } else { ",\"loading\":false" })
     o.push_str(if demo { ",\"demo\":true" } else { ",\"demo\":false" })
     o.push_str(",\"totals\":{")
-    put_num(mut o, "today_usd", t.today, 6)
-    o.push_byte(',')
-    put_num(mut o, "burn_usd_per_min", t.burn, 6)
+    put_num(mut o, "billed_today_usd", t.billed, 6)
     o.push_byte(',')
     put_num(mut o, "cache_hit_pct", t.cache * 100.0, 2)
     o.push_byte(',')
     put_int(mut o, "active_sessions", t.active.to_i64())
     o.push_byte(',')
     put_int(mut o, "alerts", t.alerts.to_i64())
-    o.push_byte(',')
-    put_num(mut o, "wasted_usd", t.wasted, 6)
-    o.push_str("},\"quota\":")
-    if plan is .Api { o.push_str("null") } else {
-        o.push_byte('{')
-        put_text(mut o, "agent", q.agent.label())
-        o.push_byte(',')
-        put_gauge(mut o, "five_hour", q.five)
-        o.push_byte(',')
-        put_gauge(mut o, "seven_day", q.week)
-        o.push_byte('}')
-    }
+    o.push_str("},\"agents\":[")
+    for i in 0..meters.len() { if i > 0 { o.push_byte(',') }; put_meter(mut o, meters[i]) }
+    o.push_byte(']')
     o.push_str(",\"sessions\":[")
     let first = true
-    for i in e.visible(.Burn) {
+    for i in e.visible(.Burn, "") {
         let s = e.sessions[i]
+        let billing = e.billing_of(s)
+        let five: Option<Gauge> = if billing is .Subscription { e.quota(s.agent).five } else { .None }
+        let each: Option<f64> = if five is .Some(g) { .Some(g.usd_per_pct) } else { .None }
         if !first { o.push_byte(',') }
         first = false
         o.push_byte('{')
         put_text(mut o, "id", s.id)
         o.push_byte(',')
         put_text(mut o, "agent", s.agent.label())
+        o.push_byte(',')
+        put_text(mut o, "provider", s.provider)
+        o.push_byte(',')
+        put_text(mut o, "billing", billing.code())
         o.push_byte(',')
         put_text(mut o, "project", s.project)
         o.push_byte(',')
@@ -164,6 +219,8 @@ pub fn render_json(e: Engine, plan: Plan, midnight_ms: i64, loading: bool, demo:
         put_int(mut o, "last_activity_ms", s.last_ms)
         o.push_str(",\"alerts\":[")
         put_alarms(mut o, s, e.now_ms, each)
+        o.push_str("],\"subagents\":[")
+        put_lanes(mut o, s, e.now_ms)
         o.push_str("]}")
     }
     o.push_str("]}\n")

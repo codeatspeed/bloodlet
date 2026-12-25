@@ -3,7 +3,7 @@
 /// anyone there speaks it; anywhere else the dashboard draws cells as usual.
 namespace bloodlet
 
-priv const TSP_HELLO: str = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"bloodlet\",\"ver\":\"0.1.0\"}\x1b\\\x1b[c"
+priv const TSP_HELLO: str = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"bloodlet\",\"ver\":\"0.2.0\"}\x1b\\\x1b[c"
 priv const TSP_OPEN: str = "\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\",\"title\":\"bloodlet\",\"font\":\"sans\",\"closable\":true}\x1b\\"
 priv const TSP_CLOSE: str = "\x1b_tsp;x;{\"id\":\"app\",\"keep\":false}\x1b\\"
 /// Every terminal answers the DA1 request within a round trip; one that doesn't isn't waited for.
@@ -52,7 +52,13 @@ priv fn da1_seen(keys: [u8]) -> bool {
 /// Whether asking could do harm or no good: multiplexers swallow the query or show it as a title.
 priv fn may_probe() -> bool needs { std.sys.Env } {
     for name in ["TMUX", "STY", "ZELLIJ"] { if std.sys.Env.var(name) is .Some(v) { if v.len() > 0 { return false } } }
-    (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "dumb" { return false }
+    // Where another terminal has left its name there is nothing to ask, and a round trip to save.
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    if program.len() > 0 { return program == "tern" }
+    for name in ["VTE_VERSION", "KITTY_WINDOW_ID", "ALACRITTY_WINDOW_ID", "KONSOLE_VERSION", "WT_SESSION", "WEZTERM_PANE", "TILIX_ID"] { if std.sys.Env.var(name) is .Some(_) { return false } }
+    !(term is "linux" | "xterm-kitty" | "xterm-ghostty" | "alacritty" | "foot")
 }
 
 /// The terminal in raw mode, and nothing else changed about it.
@@ -84,27 +90,38 @@ priv fn js(s: str) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
+/// One figure per agent, as at the top of the cell view, then those for the whole machine.
 priv fn stats_props(u: Ui, e: Engine) -> str {
     let t = e.totals(u.midnight_ms)
-    let hot = if t.burn >= 0.5 { ",\"tone\":\"error\"" } else if t.burn >= 0.1 { ",\"tone\":\"warning\"" } else { "" }
-    let last = if u.plan is .Api { "{\"label\":\"Active\",\"value\":\"${t.active}\",\"sub\":\"of ${u.rows.len()} today\"}" } else {
-        let q = e.tightest(u.plan)
-        let tone = if q.five.pct >= 90.0 { ",\"tone\":\"error\"" } else if q.five.pct >= 70.0 { ",\"tone\":\"warning\"" } else { "" }
-        "{\"label\":\"${q.agent.label()} ${u.plan.label()}, 5 hours\",\"value\":\"${percent(q.five.pct, 0)}\",\"sub\":\"${percent(q.week.pct, 0)} of 7 days${if q.five.reported { "" } else { ", estimated" }}\"$tone}"
+    let meters = e.meters(u.midnight_ms)
+    let o = "{\"items\":["
+    for m in meters {
+        let many = meters.any({ x => x.agent == m.agent && x.provider != m.provider })
+        let name = "${m.label(many)}${if m.billing is .ApiKey { ", API key" } else if m.plan.len() > 0 { " ${m.plan}" } else if m.billing is .Unknown { ", billing unknown" } else { "" }}"
+        o.push("{\"label\":${js(name)},")
+        if m.quota.five is .Some(q) {
+            let tone = if q.pct >= 90.0 { ",\"tone\":\"error\"" } else if q.pct >= 70.0 { ",\"tone\":\"warning\"" } else { "" }
+            let week = if m.quota.week is .Some(w) { ", ${percent(w.pct, 0)} of 7 days" } else { "" }
+            o.push("\"value\":\"${percent(q.pct, 0)}\",\"sub\":\"of 5 hours$week\"$tone},")
+        } else {
+            let hot = if m.burn >= 0.5 { ",\"tone\":\"error\"" } else if m.burn >= 0.1 { ",\"tone\":\"warning\"" } else { "" }
+            o.push("\"value\":${js(spend_text(m.today, m.billing))},\"sub\":${js(if m.burn > 0.0 { "today, ${spend_text(m.burn, m.billing)}/min" } else { "today" })}$hot},")
+        }
     }
-    "{\"items\":[{\"label\":\"Today\",\"value\":${js(spend_text(t.today, u.plan))}},{\"label\":\"Burn\",\"value\":${js("${money(t.burn)}/min")}$hot},{\"label\":\"Cache hits\",\"value\":\"${percent(t.cache * 100.0, 1)}\"},$last]}"
+    o.push("{\"label\":\"Cache hits\",\"value\":\"${percent(t.cache * 100.0, 1)}\",\"sub\":\"${t.active} active\"}]}")
+    o
 }
 
 priv fn alert_props(u: Ui, e: Engine) -> str {
     let t = e.totals(u.midnight_ms)
     if t.alerts == 0 { return "{\"hidden\":true}" }
     let head = if t.alerts == 1 { "1 HEMORRHAGE ALERT" } else { "${t.alerts} HEMORRHAGE ALERTS" }
-    "{\"hidden\":false,\"tone\":\"error\",\"head\":\"$head\",\"meta\":${js("${spend_text(t.wasted, u.plan)} wasted")}}"
+    "{\"hidden\":false,\"tone\":\"error\",\"head\":\"$head\",\"meta\":${js(waste_text(t))}}"
 }
 
 priv fn alert_text(u: Ui, e: Engine) -> str {
-    for i in u.rows {
-        let s = e.sessions[i]
+    for r in u.rows {
+        let s = e.sessions[r.session]
         if s.alert(e.now_ms) is .Some(k) { return "{\"text\":${js("${k.code()} in ${s.agent.label()} · ${s.project}: ${s.alert_detail(e.now_ms)}")}}" }
     }
     "{\"text\":\"\"}"
@@ -113,30 +130,44 @@ priv fn alert_text(u: Ui, e: Engine) -> str {
 /// More rows than anyone scrolls; the rest are older than all of these.
 priv const TSP_ROWS: u64 = 100
 
+priv fn row_id(e: Engine, r: Row) -> str { let p = pick_of(e, r); if p.lane == 0 { "${p.key}" } else { "${p.key}.${p.lane}" } }
+
 priv fn sessions_props(u: Ui, e: Engine) -> str {
-    let o = "{\"cols\":[{\"id\":\"agent\",\"head\":\"Agent\",\"priority\":8},{\"id\":\"project\",\"head\":\"Project\",\"grow\":1,\"truncate\":\"middle\",\"priority\":9},{\"id\":\"model\",\"head\":\"Model\",\"priority\":1},{\"id\":\"recent\",\"head\":\"Status\",\"sortable\":true,\"priority\":7},{\"id\":\"turns\",\"head\":\"Turns\",\"align\":\"end\",\"sortable\":true,\"priority\":2},{\"id\":\"cache\",\"head\":\"Cache\",\"align\":\"end\",\"sortable\":true,\"priority\":3},{\"id\":\"burn\",\"head\":\"Burn/min\",\"align\":\"end\",\"sortable\":true,\"priority\":6},{\"id\":\"total\",\"head\":\"Total\",\"align\":\"end\",\"sortable\":true,\"priority\":5}],\"selectable\":true,\"empty\":\"No agent has run in the last 24 hours\",\"rows\":["
+    let o = "{\"cols\":[{\"id\":\"agent\",\"head\":\"Agent\",\"priority\":8},{\"id\":\"project\",\"head\":\"Project\",\"grow\":1,\"truncate\":\"middle\",\"priority\":9},{\"id\":\"model\",\"head\":\"Model\",\"priority\":1},{\"id\":\"recent\",\"head\":\"Status\",\"sortable\":true,\"priority\":7},{\"id\":\"turns\",\"head\":\"Turns\",\"align\":\"end\",\"sortable\":true,\"priority\":2},{\"id\":\"cache\",\"head\":\"Cache\",\"align\":\"end\",\"sortable\":true,\"priority\":3},{\"id\":\"burn\",\"head\":\"Burn/min\",\"align\":\"end\",\"sortable\":true,\"priority\":6},{\"id\":\"total\",\"head\":\"Total\",\"align\":\"end\",\"sortable\":true,\"priority\":5}],\"selectable\":true,\"empty\":\"${if u.filter.len() > 0 { "Nothing matches the filter" } else { "No agent has run in the last 24 hours" }}\",\"rows\":["
     for i in 0..std.num.min(u.rows.len(), TSP_ROWS) {
-        let s = e.sessions[u.rows[i]]
+        let r = u.rows[i]
+        let s = e.sessions[r.session]
+        let bill = e.billing_of(s)
+        if i > 0 { o.push(",") }
+        o.push("{\"id\":\"${row_id(e, r)}\",\"cells\":{")
+        if r.lane is .Some(li) {
+            let v = s.lanes[li]
+            let status = s.lane_label(li, e.now_ms)
+            let tone = if status == "running" { "success" } else if status == "idle" { "neutral" } else { "error" }
+            let burn = v.burn(e.now_ms)
+            let hits = if v.input == 0 { 0.0 } else { v.cache_read.to_f64() * 100.0 / v.input.to_f64() }
+            o.push("\"agent\":\"\",\"project\":${js("└ ${if v.name.len() > 0 { v.name } else { "subagent" }}")},\"model\":${js(short_model(v.model))},\"recent\":{\"badge\":{\"text\":\"$status\",\"tone\":\"$tone\"}},\"turns\":\"${v.turn_no}\",\"cache\":\"${percent(hits, 1)}\",\"burn\":\"${if burn > 0.0 { spend_text(burn, bill) } else { "-" }}\",\"total\":\"${spend_text(v.cost, bill)}\"}}")
+            continue
+        }
         let bad = s.alert(e.now_ms) is .Some(_)
         let tone = if bad { "error" } else if s.is_active(e.now_ms) { "success" } else { "neutral" }
         let burn = s.burn(e.now_ms)
-        if i > 0 { o.push(",") }
-        o.push("{\"id\":\"${s.key}\",\"cells\":{\"agent\":\"${s.agent.label()}\",\"project\":${js(s.project)},\"model\":${js(short_model(s.model))},\"recent\":{\"badge\":{\"text\":\"${s.status_label(e.now_ms)}\",\"tone\":\"$tone\"}},\"turns\":\"${s.turns}\",\"cache\":\"${percent(s.cache_ratio() * 100.0, 1)}\",\"burn\":\"${if burn > 0.0 { money(burn) } else { "-" }}\",\"total\":${js(spend_text(s.cost, u.plan))}}}")
+        o.push("\"agent\":\"${s.agent.label()}\",\"project\":${js(s.project)},\"model\":${js(short_model(s.model))},\"recent\":{\"badge\":{\"text\":\"${s.status_label(e.now_ms)}\",\"tone\":\"$tone\"}},\"turns\":\"${s.turns}\",\"cache\":\"${percent(s.cache_ratio() * 100.0, 1)}\",\"burn\":\"${if burn > 0.0 { spend_text(burn, bill) } else { "-" }}\",\"total\":\"${spend_text(s.cost, bill)}\"}}")
     }
-    let picked = if u.rows.len() > 0 { "\"${e.sessions[u.rows[u.cursor(e)]].key}\"" } else { "null" }
+    let picked = if u.rows.len() > 0 { "\"${row_id(e, u.rows[u.cursor(e)])}\"" } else { "null" }
     o.push("],\"selected\":$picked,\"sort\":{\"col\":\"${u.sort.label()}\",\"dir\":\"desc\"}}")
     o
 }
 
 priv fn inspect_props(u: Ui, e: Engine) -> str {
-    if u.rows.len() == 0 { return "{\"hidden\":true}" }
-    let s = e.sessions[u.rows[u.cursor(e)]]
+    let .Some(si) = u.inspected(e) else { return "{\"hidden\":true}" }
+    let s = e.sessions[si]
     "{\"hidden\":false,\"head\":${js("${s.agent.label()} · ${s.project}")},\"meta\":${js(short_model(s.model))}}"
 }
 
 priv fn tokens_props(u: Ui, e: Engine, legend: bool) -> str {
-    if u.rows.len() == 0 { return "{}" }
-    let s = e.sessions[u.rows[u.cursor(e)]]
+    let .Some(si) = u.inspected(e) else { return "{}" }
+    let s = e.sessions[si]
     let sent = s.tokens_in + s.cache_write
     let tool = std.num.min(s.tool_tokens, sent)
     let all = std.num.max(sent + s.cache_read + s.tokens_out, 1).to_f64()
@@ -154,8 +185,8 @@ priv fn tokens_props(u: Ui, e: Engine, legend: bool) -> str {
 
 priv fn feed_props(u: Ui, e: Engine) -> str {
     let o = "{\"cols\":[{\"id\":\"at\",\"head\":\"Time\",\"mono\":true,\"priority\":2},{\"id\":\"tool\",\"head\":\"Tool\",\"priority\":4},{\"id\":\"what\",\"head\":\"Target\",\"grow\":1,\"truncate\":\"middle\",\"priority\":5},{\"id\":\"size\",\"head\":\"Tokens\",\"align\":\"end\",\"priority\":3}],\"empty\":\"No tool calls yet\",\"rows\":["
-    if u.rows.len() > 0 {
-        let s = e.sessions[u.rows[u.cursor(e)]]
+    if u.inspected(e) is .Some(si) {
+        let s = e.sessions[si]
         let n = s.feed.len()
         for k in 0..n {
             let f = s.feed[n - 1 - k]
@@ -170,7 +201,7 @@ priv fn feed_props(u: Ui, e: Engine) -> str {
 }
 
 /// The nodes whose content changes, in the order `props_of` numbers them.
-priv const LIVE: [str; 10] = ["stats", "alert", "alert.text", "sessions", "inspect", "tokens", "legend", "feed", "sort", "plan"]
+priv const LIVE: [str; 11] = ["stats", "alert", "alert.text", "sessions", "inspect", "tokens", "legend", "feed", "sort", "tree", "filter"]
 
 priv fn props_of(i: u64, u: Ui, e: Engine) -> str {
     match i {
@@ -183,13 +214,14 @@ priv fn props_of(i: u64, u: Ui, e: Engine) -> str {
         6 => tokens_props(u, e, true)
         7 => feed_props(u, e)
         8 => "{\"text\":\"Sort: ${u.sort.label()}\",\"keys\":[\"s\"]}"
-        _ => "{\"text\":\"Plan: ${u.plan.label()}\",\"keys\":[\"p\"]}"
+        9 => "{\"text\":\"Tree: ${if u.tree { "on" } else { "off" }}\",\"keys\":[\"t\"]}"
+        _ => "{\"text\":${js("Filter: ${if u.filter.len() > 0 { u.filter.clone() } else if u.typing { "" } else { "none" }}${if u.typing { "_" } else { "" }}")},\"keys\":[\"/\"]}"
     }
 }
 
 pub struct Native {
     /// A hash of what each live node last showed.
-    shown: [u64; 10] = [0; 10]
+    shown: [u64; 11] = [0; 11]
     frame: u64 = 0
     acked: u64 = 0
 }
@@ -203,7 +235,7 @@ pub fn Native.frame_body(mut n: Native, u: Ui, e: Engine) -> str {
     for i in 0..LIVE.len { props.push(props_of(i, u, e)) }
     let ops = ""
     if n.frame == 0 {
-        ops = "[\"add\",\"main\",\"app\",null,{\"id\":\"main\",\"k\":\"col\",\"p\":{\"gap\":\"lg\"},\"c\":[{\"id\":\"stats\",\"k\":\"stats\",\"p\":${props[0]}},{\"id\":\"alert\",\"k\":\"card\",\"p\":${props[1]},\"c\":[{\"id\":\"alert.text\",\"k\":\"text\",\"p\":${props[2]}}]},{\"id\":\"sessions\",\"k\":\"table\",\"p\":${props[3]}},{\"id\":\"inspect\",\"k\":\"card\",\"p\":${props[4]},\"c\":[{\"id\":\"tokens\",\"k\":\"meter\",\"p\":${props[5]}},{\"id\":\"legend\",\"k\":\"kv\",\"p\":${props[6]}},{\"id\":\"feed\",\"k\":\"table\",\"p\":${props[7]}}]},{\"id\":\"bar\",\"k\":\"row\",\"p\":{\"gap\":\"sm\"},\"c\":[{\"id\":\"sort\",\"k\":\"button\",\"p\":${props[8]}},{\"id\":\"plan\",\"k\":\"button\",\"p\":${props[9]}},{\"id\":\"quit\",\"k\":\"button\",\"p\":{\"text\":\"Quit\",\"keys\":[\"q\"],\"variant\":\"quiet\"}}]}]}]"
+        ops = "[\"add\",\"main\",\"app\",null,{\"id\":\"main\",\"k\":\"col\",\"p\":{\"gap\":\"lg\"},\"c\":[{\"id\":\"stats\",\"k\":\"stats\",\"p\":${props[0]}},{\"id\":\"alert\",\"k\":\"card\",\"p\":${props[1]},\"c\":[{\"id\":\"alert.text\",\"k\":\"text\",\"p\":${props[2]}}]},{\"id\":\"sessions\",\"k\":\"table\",\"p\":${props[3]}},{\"id\":\"inspect\",\"k\":\"card\",\"p\":${props[4]},\"c\":[{\"id\":\"tokens\",\"k\":\"meter\",\"p\":${props[5]}},{\"id\":\"legend\",\"k\":\"kv\",\"p\":${props[6]}},{\"id\":\"feed\",\"k\":\"table\",\"p\":${props[7]}}]},{\"id\":\"bar\",\"k\":\"row\",\"p\":{\"gap\":\"sm\"},\"c\":[{\"id\":\"sort\",\"k\":\"button\",\"p\":${props[8]}},{\"id\":\"tree\",\"k\":\"button\",\"p\":${props[9]}},{\"id\":\"filter\",\"k\":\"button\",\"p\":${props[10]}},{\"id\":\"quit\",\"k\":\"button\",\"p\":{\"text\":\"Quit\",\"keys\":[\"q\"],\"variant\":\"quiet\"}}]}]}]"
         for i in 0..LIVE.len { n.shown[i] = hash_bytes(props[i]) }
     } else {
         for i in 0..LIVE.len {
@@ -251,7 +283,7 @@ pub fn App.on_tern(mut a: App, mut n: Native, message: str) -> bool {
         match ev.str_or("ev", "")? {
             "ack" => { n.acked = std.num.max(n.acked, ev.u64_or("s", 0)?); true }
             "select" | "activate" => {
-                if id == "sessions" { for i in a.ui.rows { if "${a.engine.sessions[i].key}" == ev.str_or("item", "")? { a.ui.picked = .Some(a.engine.sessions[i].key) } } }
+                if id == "sessions" { let item = ev.str_or("item", "")?; for r in a.ui.rows.clone() { if row_id(a.engine, r) == item { a.ui.picked = .Some(pick_of(a.engine, r)) } } }
                 true
             }
             "action" => {
@@ -262,7 +294,7 @@ pub fn App.on_tern(mut a: App, mut n: Native, message: str) -> bool {
                     n.shown[3] = 0
                     true
                 } else {
-                    match id { "sort" => a.on_key('s', 0, 10), "plan" => a.on_key('p', 0, 10), "quit" => false, _ => true }
+                    match id { "sort" => a.on_key('s', 0, 10), "tree" => a.on_key('t', 0, 10), "filter" => a.on_key('/', 0, 10), "quit" => false, _ => true }
                 }
             }
             _ => true

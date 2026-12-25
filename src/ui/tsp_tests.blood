@@ -25,7 +25,7 @@ test "a TSP reply is found among keys, whole or in pieces, in either wrapping" {
 }
 
 test "the first native frame describes everything, and later ones only what changed" {
-    let a = demo_app(9_000, true, .Api)
+    let a = demo_app(9_000, true)
     a.ui.refresh(a.engine, 100)
     let n = Native {}
     let first = n.frame_body(a.ui, a.engine)
@@ -36,32 +36,37 @@ test "the first native frame describes everything, and later ones only what chan
     // Nothing moved: nothing to send.
     assert n.frame_body(a.ui, a.engine) == ""
     assert n.frame == 1
-    a.on_key('p', 0, 10)
+    a.on_key('t', 0, 10)
     a.ui.refresh(a.engine, 100)
     let second = n.frame_body(a.ui, a.engine)
     assert whole_json(second)
     assert !second.contains("\"add\"")
-    assert second.contains("[\"set\",\"plan\",")
+    assert second.contains("[\"set\",\"tree\",")
     assert !second.contains("[\"set\",\"feed\",")
 }
 
-test "every native view is valid JSON on every plan, and with no sessions at all" {
-    for plan in [Plan.Api, Plan.Pro, Plan.Max, Plan.Ultra] {
-        let a = demo_app(12_000, true, plan)
+test "every native view is valid JSON: as a tree, filtered, and with no sessions at all" {
+    for (tree, filter) in [(false, ""), (true, ""), (true, "claude"), (false, "\"no\\such")] {
+        let a = demo_app(12_000, true)
+        a.ui.tree = tree
+        a.ui.filter = filter.clone()
         a.ui.refresh(a.engine, 100)
         let n = Native {}
-        assert whole_json(n.frame_body(a.ui, a.engine))
-        let none = Engine.new(Pricing.new(), BASE)
-        let u = Ui { plan }
-        u.refresh(none, 100)
-        let empty = Native {}
-        assert whole_json(empty.frame_body(u, none))
+        let body = n.frame_body(a.ui, a.engine)
+        assert whole_json(body)
+        assert body.contains("Write the cart tests") == tree
+        assert body.contains("claude max 5x") && body.contains("opencode, API key") && body.contains("antigravity, billing unknown")
     }
+    let none = Engine.new(Pricing.new(), BASE)
+    let u = Ui {}
+    u.refresh(none, 100)
+    let empty = Native {}
+    assert whole_json(empty.frame_body(u, none))
 }
 
 test "at most two frames wait for Tern to draw them" {
     let n = Native {}
-    let a = demo_app(1_000, true, .Api)
+    let a = demo_app(1_000, true)
     assert n.has_credit()
     n.frame = 1
     assert n.has_credit()
@@ -72,13 +77,13 @@ test "at most two frames wait for Tern to draw them" {
 }
 
 test "clicks in Tern pick, sort and quit; junk is ignored" {
-    let a = demo_app(9_000, true, .Api)
+    let a = demo_app(9_000, true)
     let n = Native {}
     a.ui.refresh(a.engine, 100)
-    let key = "${a.engine.sessions[a.ui.rows[2]].key}"
+    let key = "${a.engine.sessions[a.ui.rows[2].session].key}"
     assert a.on_tern(mut n, "e;{\"ev\":\"select\",\"sf\":\"app\",\"id\":\"sessions\",\"item\":\"$key\"}")
     a.ui.refresh(a.engine, 100)
-    assert "${a.engine.sessions[a.ui.rows[a.ui.cursor(a.engine)]].key}" == key
+    assert "${a.engine.sessions[a.ui.rows[a.ui.cursor(a.engine)].session].key}" == key
     assert a.on_tern(mut n, "e;{\"ev\":\"action\",\"sf\":\"app\",\"id\":\"sessions\",\"act\":\"sort\",\"value\":{\"col\":\"cache\",\"dir\":\"asc\"}}")
     assert a.ui.sort.label() == "cache"
     assert a.on_tern(mut n, "e;{\"ev\":\"action\"")

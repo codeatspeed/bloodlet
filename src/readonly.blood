@@ -1,0 +1,49 @@
+/// Keeps bloodlet read-only, whatever it or a library asks for. Everything but `--update-prices` runs
+/// under this layer: files open for reading or not at all, and nothing can be created, changed,
+/// renamed, removed or locked.
+namespace bloodlet
+
+priv fn refused(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EACCES, path) }
+
+/// SQLite's index of a write-ahead log. Its readers mark their place in it, which is a write; with
+/// no index to be found, the library reads the log itself.
+priv fn is_wal_index(path: str) -> bool { path.ends_with("-shm") }
+
+pub layer ReadOnlyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) || is_wal_index(path) { fail refused(path) }
+        std.sys.Fs.open(path, .Read)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if is_wal_index(path) { fail std.sys.io_of(std.os.ENOENT, path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { !is_wal_index(path) && std.sys.Fs.exists(path)? }
+    /// No lock is taken, so an agent never waits for us. Who reads must check that nothing moved.
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { fail refused("") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail refused(path) }
+    fn remove(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail refused(from) }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail refused(path) }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail refused("") }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail refused("") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail refused("") }
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail refused(from) }
+    fn write_os(_path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail refused("") }
+    fn remove_os(_path: std.path.OsPath) fails { std.sys.IoError } { fail refused("") }
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail refused("") }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail refused("") }
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } { fail refused(link) }
+    fn create_dir_mode_os(_path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail refused("") }
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail refused(from) }
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail refused(path) }
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail refused(path) }
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail refused("") }
+    ..
+}

@@ -127,3 +127,33 @@ test "Antigravity: turns, cached input, and answers matched to calls by order" {
     assert sink.events[4].call_id == sink.events[2].call_id && sink.events[4].is_error
     assert sink.events[4].error_sig == "exit status 1"
 }
+
+test "skimming a line finds the same members a parser does, whatever is in the strings" {
+    let line: [u8] = "{\"a\":\"x\\\"}],{\\\\\",\"b\" : [1, {\"c\":\"]\"} ,\"\\\\\"], \"n\":-12.5e3,\"t\":true,\"s\":{\"usage\":{}},\"z\":\"\"}"
+    let seen: Vec<str> = []
+    let w = Walk.new(line, 0)
+    let c = std.json.Cursor.new(line)
+    while w.next(line) is .Some(m) {
+        seen.push(std.text.from_utf8_lossy(line[m.key_from..m.key_to]))
+        let .Some(f) = c.next_field()? else { assert false; return }
+        assert std.text.from_utf8_lossy(m.value(line)) == std.text.from_utf8_lossy(f.value.raw()?)
+        assert m.is(line, f.key_raw)
+    }
+    assert c.next_field()? is .None
+    assert seen.len() == 6
+    let inner = Walk.new(line, 0)
+    inner.next(line)
+    let .Some(b) = inner.next(line) else { assert false; return }
+    let each = Walk.new(line, b.from)
+    let n: u64 = 0
+    while each.next(line) is .Some(_) { n += 1 }
+    assert n == 3
+    // Cut anywhere, it stops rather than reading past the end or inventing a member.
+    for to in 0..line.len() {
+        let cut = line[0..to]
+        let k = Walk.new(cut, 0)
+        let got: u64 = 0
+        while k.next(cut) is .Some(m) { got += 1; assert m.to < to }
+        assert got <= 6
+    }
+}

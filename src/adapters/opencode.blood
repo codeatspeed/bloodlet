@@ -23,6 +23,8 @@ pub struct OpenCode {
     open_parts: Vec<str> = []
     /// Tool calls already reported as started.
     begun: Set<u64> = Set.new()
+    /// Tool calls already reported as over.
+    ended: Set<u64> = Set.new()
     /// What went wrong on the last look, or "".
     trouble: str = ""
 }
@@ -41,6 +43,19 @@ priv fn oc_stamp(path: str) -> u64 needs { std.sys.Fs } {
     h
 }
 
+/// Changes when OpenCode folds its log back into the database, or starts the log over. We take no
+/// lock to prevent that, so what was read across it may be a mix of old and new.
+priv fn oc_epoch(path: str) -> u64 needs { std.sys.Fs } {
+    let main = try { let s = std.sys.Fs.stat(path)?; hash_two(s.len, s.modified.ns.to_u64()) } catch { std.sys.IoError { .. } => 0 }
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open("$path-wal", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 32, mut head)?
+    } catch { std.sys.IoError { .. } => () }
+    hash_two(main, hash_bytes(head.view_of()))
+}
+
 /// Reads what changed since the last look. `since_ms` leaves out sessions untouched for longer.
 pub fn OpenCode.poll(mut o: OpenCode, since_ms: i64, now_ms: i64, mut sink: Sink) needs { std.sys.Fs } {
     if o.started && now_ms - o.looked_ms < OPENCODE_POLL_MS { return }
@@ -48,14 +63,17 @@ pub fn OpenCode.poll(mut o: OpenCode, since_ms: i64, now_ms: i64, mut sink: Sink
     let stamp = oc_stamp(o.path)
     let further = since_ms < o.reached_ms - 3_600_000
     if stamp == o.stamp && o.started && !further { return }
+    let epoch = oc_epoch(o.path)
     o.trouble = try {
         let db = bsqlite.Database.open(o.path)?
         let said = try { oc_read(mut o, mut db, since_ms, mut sink)?; "" } catch { e => bsqlite.error_text(e) }
         bsqlite.Database.close(move db)
         said
     } catch { e => bsqlite.error_text(e) }
-    // A busy or half-written database is read again next time.
-    if o.trouble.len() == 0 { o.stamp = stamp }
+    if o.trouble.len() == 0 && oc_epoch(o.path) == epoch { o.stamp = stamp; return }
+    // Start over next time. What has been reported is remembered, so nothing counts twice.
+    o.started = false
+    o.sessions.clear()
 }
 
 priv fn cell_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 {
@@ -68,10 +86,18 @@ priv fn cell_str(r: bsqlite.RowSet, row: u64, col: u64) -> str {
     v.as_str() ?? ""
 }
 
+/// `max(rowid)` would say the same after reading the whole table; this reads its last page.
+priv fn newest_row(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = db.query("select rowid from $table order by rowid desc limit 1")?
+    if r.len() == 0 { 0 } else { cell_i64(r, 0, 0) }
+}
+
+/// Messages read at a time. A long session's data, all at once, would fill the memory.
+priv const OC_BATCH: u64 = 32
+
 priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let newest = db.query("select (select max(rowid) from message), (select max(rowid) from part)")?
-    let message_top = cell_i64(newest, 0, 0)
-    let part_top = cell_i64(newest, 0, 1)
+    let message_top = newest_row(mut db, "message")?
+    let part_top = newest_row(mut db, "part")?
     if !o.started || since_ms < o.reached_ms - 3_600_000 {
         o.reached_ms = since_ms
         let live = db.query_params("select id from session where time_updated > ? order by time_updated", [bsqlite.OwnedVal.Int(since_ms)])?
@@ -132,14 +158,38 @@ priv fn oc_load(mut o: OpenCode, mut db: bsqlite.Database, id: str, message_top:
     }
     let lane: u64 = if root == id { 0 } else { hash_bytes(id) }
     o.sessions.insert(id.clone(), OcSession { root: move root, project: move project, lane })
-    let messages = db.query_params("select id, data from message where session_id = ? and rowid <= ? order by time_created, id", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(message_top)])?
-    let parts = db.query_params("select id, message_id, data from part where session_id = ? and rowid <= ? order by message_id, id", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(part_top)])?
+    let messages = db.query_params("select id, rowid from message where session_id = ? order by time_created, id", [bsqlite.OwnedVal.text(id)])?
+    let from: u64 = 0
+    while from < messages.len() {
+        let to = std.num.min(from + OC_BATCH, messages.len())
+        oc_batch(mut o, mut db, id, messages, from, to, message_top, part_top, mut sink)?
+        from = to
+    }
+}
+
+/// Reads messages `from..to` of a session's list, with their parts. Ids grow with time, so a
+/// range of them finds these messages through the index, and few of anyone else's. Whatever came
+/// after the two tops is left for the next look.
+priv fn oc_batch(mut o: OpenCode, mut db: bsqlite.Database, session: str, list: bsqlite.RowSet, from: u64, to: u64, message_top: i64, part_top: i64, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lo = cell_str(list, from, 0)
+    let hi = lo.clone()
+    for i in from..to {
+        let id = cell_str(list, i, 0)
+        if id < lo { lo = id.clone() }
+        if id > hi { hi = id.clone() }
+    }
+    let range = [bsqlite.OwnedVal.text(lo), bsqlite.OwnedVal.text(hi)]
+    let messages = db.query_params("select id, data from message where id between ? and ?", range)?
+    let parts = db.query_params("select message_id, rowid, id, data from part where message_id between ? and ? order by message_id, id", range)?
+    let data: Map<str, u64> = Map.new()
+    for i in 0..messages.len() { data.insert(cell_str(messages, i, 0), i) }
     let of: Map<str, Vec<u64>> = Map.new()
-    for p in 0..parts.len() { of.push_entry(cell_str(parts, p, 1), p) }
-    for i in 0..messages.len() {
-        let mid = cell_str(messages, i, 0)
-        if of.get_view_str(mid) is .Some(rows) { for k in 0..rows.len() { let p = rows[k]; oc_part(mut o, id, cell_str(parts, p, 0), cell_str(parts, p, 2), mut sink) } }
-        oc_message(mut o, id, mid, cell_str(messages, i, 1), mut sink)
+    for p in 0..parts.len() { if cell_i64(parts, p, 1) <= part_top { of.push_entry(cell_str(parts, p, 0), p) } }
+    for i in from..to {
+        let id = cell_str(list, i, 0)
+        if cell_i64(list, i, 1) > message_top { continue }
+        if of.get_view_str(id) is .Some(rows) { for k in 0..rows.len() { let p = rows[k]; oc_part(mut o, session, cell_str(parts, p, 2), cell_str(parts, p, 3), mut sink) } }
+        if data.get_cloned_str(id) is .Some(m) { oc_message(mut o, session, id, cell_str(messages, m, 1), mut sink) }
     }
 }
 
@@ -181,6 +231,8 @@ priv fn oc_turn(mut o: OpenCode, session: str, id: str, m: std.json.Cursor, mut 
     let e = oc_event(o, session, if was is .None { .Turn } else { .TurnMore })
     e.timestamp_ms = if completed > 0 { completed } else { created }
     e.model = m.str_or("modelID", "")?
+    e.provider = m.str_or("providerID", "")?
+    if e.lane != 0 { e.lane_name = m.str_or("agent", m.str_or("mode", "")?)? }
     e.tokens_in = now.input.saturating_sub(old.input)
     e.tokens_out = now.output.saturating_sub(old.output)
     e.cache_read = now.cache_read.saturating_sub(old.cache_read)
@@ -196,19 +248,48 @@ priv fn oc_part(mut o: OpenCode, session: str, id: str, data: str, mut sink: Sin
     // that the message doesn't already hold.
     let head: [u8] = data
     if !has(head[0..std.num.min(head.len(), 200)], "\"tool\"") { return }
-    let finished = try { oc_call(mut o, session, id, std.json.Cursor.new(data), mut sink)? } catch { std.json.Bad { .. } => true }
+    let finished = try { oc_call(mut o, session, id, data, mut sink)? } catch { std.json.Bad { .. } => true }
     if !finished { keep_open(mut o.open_parts, id) }
 }
 
 /// Reports a tool call and its answer. Answers whether the call is over.
-priv fn oc_call(mut o: OpenCode, session: str, id: str, p: std.json.Cursor, mut sink: Sink) -> bool fails { std.json.Bad } {
-    if p.str_or("type", "")? != "tool" { return true }
-    let .Some(s) = p.opt_field("state")? else { return true }
-    let status = s.str_or("status", "")?
-    if status == "pending" { return false }
+priv fn oc_call(mut o: OpenCode, session: str, id: str, b: [u8], mut sink: Sink) -> bool fails { std.json.Bad } {
+    let kind = ""
+    let tool = "tool"
+    let state: Option<Member> = .None
+    let w = Walk.new(b, 0)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "type") { kind = f.str(b) }
+        else if f.is(b, "tool") { tool = f.str(b) }
+        else if f.is(b, "state") { state = .Some(f) }
+    }
+    if kind != "tool" { return true }
+    let .Some(s) = state else { return true }
+    let status = ""
     let start: i64 = 0
     let end: i64 = 0
-    if s.opt_field("time")? is .Some(t) { start = t.i64_or("start", 0)?; end = t.i64_or("end", start)? }
+    let failed = false
+    let input: Option<Member> = .None
+    let output: Option<Member> = .None
+    let error: Option<Member> = .None
+    let each = Walk.new(b, s.from)
+    while each.next(b) is .Some(f) {
+        if f.is(b, "status") { status = f.str(b) }
+        else if f.is(b, "input") { input = .Some(f) }
+        else if f.is(b, "output") { output = .Some(f) }
+        else if f.is(b, "error") { error = .Some(f) }
+        else if f.is(b, "time") {
+            let t = std.json.Cursor.new(f.value(b))
+            start = t.i64_or("start", 0)?
+            end = t.i64_or("end", start)?
+        }
+        else if f.is(b, "metadata") {
+            // A command that ran and failed is "completed", with its exit code on the side.
+            let m = Walk.new(b, f.from)
+            while m.next(b) is .Some(x) { if x.is(b, "exit") { failed = b[x.from] == '-' || x.count(b) != 0 } }
+        }
+    }
+    if status == "pending" { return false }
     let key = hash_bytes(id)
     if !o.begun.contains(key) {
         o.begun.insert(key)
@@ -216,23 +297,20 @@ priv fn oc_call(mut o: OpenCode, session: str, id: str, p: std.json.Cursor, mut 
         e.timestamp_ms = start
         e.call_id = key
         e.ahead = true
-        e.tool_name = p.str_or("tool", "tool")?
-        if s.opt_field("input")? is .Some(input) { e.tool_input_hash = call_hash(e.tool_name, input); e.tool_target = call_target(input) }
+        e.tool_name = move tool
+        if input is .Some(f) { let c = std.json.Cursor.new(f.value(b)); e.tool_input_hash = call_hash(e.tool_name, c); e.tool_target = call_target(c) }
         sink.events.push(move e)
     }
     if status != "completed" && status != "error" { return false }
+    if o.ended.contains(key) { return true }
+    o.ended.insert(key)
     let e = oc_event(o, session, .Result)
     e.timestamp_ms = end
     e.call_id = key
     e.ahead = true
-    e.is_error = status == "error"
-    // A command that ran and failed is "completed", with its exit code on the side.
-    if s.opt_field("metadata")? is .Some(meta) {
-        if meta.kind()? is .Object { if meta.opt_field("exit")? is .Some(x) { if x.kind()? is .Number { if x.as_i64()? != 0 { e.is_error = true } } } }
-    }
-    let said = if status == "error" { s.opt_field("error")? } else { s.opt_field("output")? }
-    if said is .Some(body) {
-        let a = read_answer(body)?
+    e.is_error = failed || status == "error"
+    if (if status == "error" { error } else { output }) is .Some(f) {
+        let a = skim_answer(b, f, e.is_error)
         e.result_tokens = estimate_tokens(a.bytes)
         if e.is_error { e.error_sig = error_signature(a.text) }
     }

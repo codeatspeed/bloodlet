@@ -46,7 +46,7 @@ priv fn antigravity_step(mut st: Stream, r: std.json.Cursor, mut sink: Sink) fai
     let failed = status == "ERROR" || kind == "ERROR_MESSAGE" || text.len() > 0
     let bytes = text.len()
     if r.opt_field("content")? is .Some(c) {
-        let a = read_answer(c)?
+        let a = read_answer(c, failed && text.len() == 0)?
         bytes += a.bytes
         if text.len() == 0 { text = a.text.clone() }
     }

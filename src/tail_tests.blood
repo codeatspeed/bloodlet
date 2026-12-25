@@ -97,6 +97,63 @@ test "OpenCode: later looks report only what is new, and finish what was running
     }
 }
 
+test "read-only: a live write-ahead log is read whole, no file beside it changes, and nothing counts twice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-ro")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("opencode.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        sql(mut db, "pragma journal_mode=wal")?
+        oc_schema(mut db)?
+        sql(mut db, "insert into session values ('s1', null, '/home/me/web', $NOW)")?
+        add_message(mut db, "m1", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
+        add_part(mut db, "p1", "m1", "s1", OC_FAILED_BASH)?
+        assert std.sys.Fs.stat("$path-wal")?.len > 0 && std.sys.Fs.exists("$path-shm")?
+        let index = std.sys.Fs.read("$path-shm")?
+        let log = std.sys.Fs.read("$path-wal")?
+        let o = OpenCode { path: path.clone() }
+        let sink = Sink {}
+        provide { ReadOnlyFs } {
+            o.poll(NOW - DAY_MS, NOW, mut sink)
+            assert o.trouble == "" && sink.events.len() == 3
+            // Read again from the start, as after OpenCode has tidied up in the middle of a look.
+            o.started = false
+            o.stamp = 0
+            o.sessions.clear()
+            o.poll(NOW - DAY_MS, NOW + 600, mut sink)
+            assert o.trouble == "" && sink.events.len() == 3
+        }
+        assert std.sys.Fs.read("$path-shm")? == index && std.sys.Fs.read("$path-wal")? == log
+        // OpenCode was never kept from writing, and what it wrote is seen.
+        add_message(mut db, "m2", "s1", oc_turn_json(7, 3, "0.1", ",\"completed\":1798124404000"))?
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 1200, mut sink) }
+        assert o.trouble == "" && sink.events.len() == 4 && sink.events[3].tokens_in == 7
+    }
+}
+
+test "read-only: every way to change a file is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-ro2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        std.sys.write_text(path, "kept")?
+        provide { ReadOnlyFs } {
+            assert (try std.sys.write_text(path, "x")) is .Err(_)
+            assert (try std.sys.Fs.write_atomic(path, "x")) is .Err(_)
+            assert (try std.sys.Fs.remove(path)) is .Err(_)
+            assert (try std.sys.Fs.rename(path, "$path.b")) is .Err(_)
+            assert (try std.sys.Fs.make_dir_all("$path.d/e")) is .Err(_)
+            assert (try std.sys.Fs.remove_tree(path)) is .Err(_)
+            for how in [std.sys.OpenHow.ReadWrite, std.sys.OpenHow.Truncate, std.sys.OpenHow.Append] {
+                match (try std.sys.Fs.open(path, how)) { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }, .Err(_) => () }
+            }
+            assert std.sys.Fs.read_text(path)? == "kept"
+        }
+        assert std.sys.Fs.list(std.path.parent(path)?)?.len() == 1
+    }
+}
+
 priv fn claude_reply(n: u64) -> str { "{\"message\":{\"model\":\"claude-opus-5-6\",\"id\":\"m$n\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}},\"type\":\"assistant\",\"timestamp\":\"2026-12-24T15:00:00.000Z\",\"cwd\":\"/x/shop\",\"sessionId\":\"s1\"}\n" }
 
 test "logs are followed by byte offset, and half a line waits for its other half" {
@@ -151,24 +208,82 @@ test "a snapshot is one line of valid JSON with the alert in it" {
         e.apply(AgentEvent { kind: .Result, call_id: n, is_error: true, error_sig: "no \"rule\"", ..base.clone() })
     }
     let out = std.bytes.Bytes.new()
-    render_json(e, .Max, 0, false, true, mut out)
+    e.set_account(Account { agent: .OpenCode, billing: .ApiKey })
+    render_json(e, 0, false, true, mut out)
     let text = out.to_str()?
     assert text.ends_with("}\n") && text.lines().len() == 1
     let root = std.json.Cursor.new(text)
     let s = root.field("sessions")?.index(0)?
     assert s.field("id")?.as_str()? == "s\"1"
     assert s.field("status")?.as_str()? == "LOOP!"
+    assert s.field("billing")?.as_str()? == "api_key"
     assert s.field("alerts")?.index(0)?.field("kind")?.as_str()? == "REPEAT_FAIL"
-    assert s.field("alerts")?.index(0)?.field("wasted_quota_pct")?.as_f64()? > 0.0
     assert root.field("totals")?.field("alerts")?.as_u64()? == 1
-    assert root.field("quota")?.field("five_hour")?.field("source")?.as_str()? == "estimate"
+    let a = root.field("agents")?.index(0)?
+    assert a.field("agent")?.as_str()? == "opencode" && a.field("amounts")?.as_str()? == "billed"
+    assert a.field("quota")?.kind()? is .Null
+}
+
+test "a snapshot of the demo: quotas, subagents, and what an alert costs, all parse" {
+    let e = demo_at(9_000)
+    let out = std.bytes.Bytes.new()
+    render_json(e, 0, false, true, mut out)
+    let text = out.to_str()?
+    assert (try std.json.Doc.parse(text)) is .Ok(_)
+    let root = std.json.Cursor.new(text)
+    assert root.field("schema")?.as_u64()? == 2
+    let claude = root.field("agents")?.index(0)?
+    assert claude.field("plan")?.as_str()? == "max 5x"
+    assert claude.field("quota")?.field("five_hour")?.field("source")?.as_str()? == "provider"
+    let named = false
+    let each = root.field("sessions")?
+    while each.next_elem()? is .Some(s) { if s.field("agent")?.as_str()? == "claude" { named = s.field("subagents")?.index(0)?.field("name")?.as_str()? == "Find where tax is applied" } }
+    assert named
 }
 
 test "the command line" {
-    let .Ok(o) = parse_options(["--plan", "max", "--no-gore", "--silent"]) else { assert false; return }
-    assert o.plan is .Max && !o.gore && o.silent && !o.json
-    let .Ok(p) = parse_options(["--plan=pro"]) else { assert false; return }
-    assert p.plan is .Pro
-    assert parse_options(["--plan"]) is .Err(_)
+    let .Ok(o) = parse_options(["--no-gore", "--silent"]) else { assert false; return }
+    assert !o.gore && o.silent && !o.json && !o.update
+    let .Ok(u) = parse_options(["--update-prices"]) else { assert false; return }
+    assert u.update
+    // It was needed before; a script that still passes it is told why it fails.
+    let .Err(why) = parse_options(["--plan", "max"]) else { assert false; return }
+    assert why.contains("found by itself")
     assert parse_options(["--what"]) is .Err(_)
+}
+
+test "the collector finds who is here and how each pays, and never lets a key out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-who")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("claude")?)?
+        std.sys.Fs.make_dir_all(dir.join("codex")?)?
+        let state = dir.join("claude.json")?
+        let settings = dir.join("settings.json")?
+        std.sys.write_text(state, "{\"oauthAccount\":{\"organizationType\":\"claude_max\",\"organizationRateLimitTier\":\"default_claude_max_20x\"}}")?
+        std.sys.write_text(settings, "{\"theme\":\"dark\"}")?
+        std.sys.write_text(dir.join("codex.json")?, "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"sk-secret\"}")?
+        std.sys.write_text(dir.join("oc.json")?, "{\"openai\":{\"type\":\"oauth\",\"access\":\"tok-secret\"},\"xai\":{\"type\":\"api\",\"key\":\"sk-secret\"}}")?
+        let e = Engine.new(Pricing.new(), NOW)
+        let c = Collector.new(Places { claude: [dir.join("claude")?], codex: [dir.join("codex")?], claude_state: [state.clone()], claude_settings: [settings.clone()], codex_auth: [dir.join("codex.json")?], opencode_auth: [dir.join("oc.json")?] }, DAY_MS)
+        c.pump(mut e, NOW, 1_000_000_000)
+        assert e.billing(.Claude, "") is .Subscription && e.billing(.Codex, "") is .ApiKey
+        assert e.billing(.OpenCode, "openai") is .Subscription && e.billing(.OpenCode, "xai") is .ApiKey
+        assert e.billing(.Antigravity, "") is .Unknown
+        let m = e.meters(0)
+        assert m.len() == 3 && m[0].plan == "max 20x"
+        // Two kinds of sign-in and nothing used yet: no telling which it will be.
+        assert m[1].billing is .Unknown
+        let out = std.bytes.Bytes.new()
+        render_json(e, 0, false, false, mut out)
+        assert !out.to_str()?.contains("secret")
+        for a in e.accounts { assert !"${a.provider}${a.plan}".contains("secret") }
+        // The user puts a key in the settings, then takes it out again.
+        std.sys.write_text(settings, "{\"env\":{\"ANTHROPIC_API_KEY\":\"sk-secret\"}}")?
+        c.pump(mut e, NOW + 6_000, 1_000_000_000)
+        assert e.billing(.Claude, "") is .ApiKey
+        std.sys.write_text(settings, "{}")?
+        c.pump(mut e, NOW + 12_000, 1_000_000_000)
+        assert e.billing(.Claude, "") is .Subscription
+    }
 }

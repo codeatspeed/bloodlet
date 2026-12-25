@@ -4,27 +4,35 @@ namespace bloodlet
 
 pub fn codex_line(mut st: Stream, line: [u8], mut sink: Sink) {
     if !codex_matters(line) { return }
-    try { codex_record(mut st, std.json.Cursor.new(line), mut sink)? } catch { std.json.Bad { .. } => () }
+    let kind: [u8] = line[0..0]
+    let stamp = Member { from: 0, to: 0 }
+    let load = Member { from: 0, to: 0 }
+    let w = Walk.new(line, 0)
+    while w.next(line) is .Some(f) {
+        if f.is(line, "type") { kind = f.text(line) }
+        else if f.is(line, "timestamp") { stamp = f }
+        else if f.is(line, "payload") { load = f }
+    }
+    if load.to == 0 || line[load.from] != '{' { return }
+    let at_ms = if stamp.to > 0 { parse_ms(stamp.str(line)) } else { 0 }
+    if std.bytes.starts_with(kind, "response_item") { codex_item(st, line, load.from, at_ms, mut sink); return }
+    try { codex_record(mut st, std.text.from_utf8_lossy(kind), std.json.Cursor.new(load.value(line)), at_ms, mut sink)? } catch { std.json.Bad { .. } => () }
 }
 
 /// Every record names its type early on; the long ones are prompts and reasoning, of no use here.
 priv fn codex_matters(line: [u8]) -> bool {
     let head = line[0..std.num.min(line.len(), 260)]
-    has(head, "\"session_meta\"") || has(head, "\"turn_context\"") || has(head, "\"token_count\"") || has(head, "tool_call") || has(head, "\"function_call")
+    has(head, "_call") || has(head, "\"token_count\"") || has(head, "\"turn_context\"") || has(head, "\"session_meta\"")
 }
 
-priv fn codex_record(mut st: Stream, root: std.json.Cursor, mut sink: Sink) fails { std.json.Bad } {
-    let .Some(p) = root.opt_field("payload")? else { return }
-    if !(p.kind()? is .Object) { return }
-    let at_ms = parse_ms(root.str_or("timestamp", "")?)
-    match root.str_or("type", "")? {
+priv fn codex_record(mut st: Stream, kind: str, p: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    match kind {
         "session_meta" => { codex_header(mut st, p)? }
         "turn_context" => {
             if p.opt_str("model")? is .Some(m) { st.model = m.clone() }
             if st.project.len() == 0 { st.project = basename(p.str_or("cwd", "")?) }
         }
         "event_msg" => { if p.str_or("type", "")? == "token_count" { codex_tokens(mut st, p, at_ms, mut sink)? } }
-        "response_item" => { codex_item(st, p, at_ms, mut sink)? }
         _ => ()
     }
 }
@@ -36,7 +44,7 @@ priv fn codex_header(mut st: Stream, p: std.json.Cursor) fails { std.json.Bad } 
     let parent = p.opt_str("parent_thread_id")? ?? ""
     st.project = basename(p.str_or("cwd", "")?)
     // A subagent's thread runs beside its parent's, in the same session.
-    if parent.len() > 0 && parent != id { st.lane = hash_bytes(id); st.session = parent.clone() }
+    if parent.len() > 0 && parent != id { st.lane = hash_bytes(id); st.lane_name = p.opt_str("agent_nickname")? ?? ""; st.session = parent.clone() }
     else { st.session = id.clone() }
 }
 
@@ -54,7 +62,7 @@ priv fn codex_tokens(mut st: Stream, p: std.json.Cursor, at_ms: i64, mut sink: S
     let cached = std.num.min(last.u64_or("cached_input_tokens", 0)?, input)
     let wrote = std.num.min(last.u64_or("cache_write_input_tokens", 0)?, input - cached)
     sink.events.push(AgentEvent {
-        kind: .Turn, session_id: st.session.clone(), lane: st.lane, agent: .Codex, project: st.project.clone(), model: st.model.clone(), timestamp_ms: at_ms
+        kind: .Turn, session_id: st.session.clone(), lane: st.lane, lane_name: st.lane_name.clone(), agent: .Codex, project: st.project.clone(), model: st.model.clone(), timestamp_ms: at_ms
         tokens_in: input - cached - wrote, cache_read: cached, cache_write: wrote, tokens_out: last.u64_or("output_tokens", 0)?, prompt_tokens: input
     })
 }
@@ -70,26 +78,37 @@ priv fn codex_quota(r: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.
         if w.u64_or("window_minutes", 0)? <= 1440 { q.five_hour_pct = pct; q.five_hour_resets_ms = resets }
         else { q.week_pct = pct; q.week_resets_ms = resets }
     }
+    let plan = r.opt_str("plan_type")? ?? ""
+    if plan.len() > 0 { sink.plans.push(PlanSeen { agent: .Codex, plan, at_ms }) }
     if q.five_hour_pct >= 0.0 || q.week_pct >= 0.0 { sink.quotas.push(q) }
 }
 
-priv fn codex_item(st: Stream, p: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
-    let kind = p.str_or("type", "")?
-    let call_id = hash_bytes(p.opt_str_raw("call_id")? ?? [])
-    let e = AgentEvent { kind: .Call, session_id: st.session.clone(), lane: st.lane, agent: .Codex, timestamp_ms: at_ms, call_id, ahead: true }
+/// Reads a call or an answer from the payload at `from`, each field once: answers can be long.
+priv fn codex_item(st: Stream, b: [u8], from: u64, at_ms: i64, mut sink: Sink) {
+    let kind = ""
+    let name = "tool"
+    let e = AgentEvent { kind: .Call, session_id: st.session.clone(), lane: st.lane, agent: .Codex, timestamp_ms: at_ms, ahead: true }
+    let said: Option<Member> = .None
+    let w = Walk.new(b, from)
+    while w.next(b) is .Some(f) {
+        if f.is(b, "type") { kind = f.str(b) }
+        else if f.is(b, "call_id") { e.call_id = hash_bytes(f.text(b)) }
+        else if f.is(b, "name") { name = f.str(b) }
+        else if f.is(b, "arguments") || f.is(b, "input") || f.is(b, "output") { said = .Some(f) }
+    }
     match kind {
         "function_call" => {
-            e.tool_name = p.str_or("name", "tool")?
-            let args = p.str_or("arguments", "")?
+            let args = if said is .Some(f) { f.str(b) } else { "" }
             let c = std.json.Cursor.new(args)
-            e.tool_input_hash = call_hash(e.tool_name, c)
+            e.tool_input_hash = call_hash(name, c)
             e.tool_target = call_target(c)
+            e.tool_name = name
         }
-        "custom_tool_call" => { codex_script(mut e, p.str_or("name", "tool")?, p.str_or("input", "")?) }
+        "custom_tool_call" => { codex_script(mut e, name, if said is .Some(f) { f.str(b) } else { "" }) }
         "function_call_output" | "custom_tool_call_output" => {
             e.kind = .Result
-            if p.opt_field("output")? is .Some(out) {
-                let a = read_answer(out)?
+            if said is .Some(f) {
+                let a = skim_answer(b, f, true)
                 e.result_tokens = estimate_tokens(a.bytes)
                 if codex_failed(a.text) { e.is_error = true; e.error_sig = error_signature(codex_complaint(a.text)) }
             }
