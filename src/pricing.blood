@@ -119,7 +119,7 @@ priv fn tier_name(t: Tier) -> str { match t { .Pro => "pro", .Max => "max", .Ult
 /// The size of a plan by the name its provider gives it. An unknown one counts as small, so that
 /// what is left is never overstated.
 pub fn tier_of(plan: str) -> Tier {
-    if plan.contains("20x") { .Ultra } else if plan.contains("5x") || plan == "max" { .Max } else { .Pro }
+    if plan.contains("20x") || plan == "pro 200" || plan == "pro 500" { .Ultra } else if plan.contains("5x") || plan == "max" || plan == "pro 100" { .Max } else { .Pro }
 }
 
 /// A subscription's allowance in API-equivalent dollars. Providers do not publish these, so they

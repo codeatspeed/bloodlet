@@ -273,3 +273,14 @@ test "amounts are short and exact enough" {
     assert clock_text(BASE, 3_600_000) == "16:00:00"
     assert braille(0b11) == 0x2809 && braille(0xFF) == 0x28FF
 }
+
+priv fn g(pct: f64) -> Option<Gauge> { .Some(Gauge { pct, usd_per_pct: 1.0, resets_ms: 0, reported: true }) }
+
+test "a narrow screen names the limit that will be reached first" {
+    let m = Meter { agent: .Claude, provider: "", billing: .Subscription, plan: "max 20x", today: 1.0, burn: 0.0, sessions: 1, active: 0, quota: Quota { five: g(22.0), week: g(41.0), model: g(60.0) } }
+    assert meter_word(m, palette(true)).0 == "22% of 5h"
+    m.quota.model = g(83.0)
+    assert meter_word(m, palette(true)).0 == "83% of one model"
+    m.quota.week = g(90.0)
+    assert meter_word(m, palette(true)).0 == "90% of 7d"
+}

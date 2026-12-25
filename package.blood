@@ -11,4 +11,5 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: Ffi {}
+    toolchain: "0.0.22"
 }

@@ -35,6 +35,21 @@ priv fn is_api_name(b: [u8], m: Member) -> bool {
     false
 }
 
+/// What a provider calls its plan, for people. OpenAI sells three sizes of Pro, at 100, 200 and 500
+/// dollars a month, under names only it uses. A name not listed here is shown as it came.
+pub fn plan_label(agent: Agent, raw: str) -> str {
+    if !(agent is .Codex) { return raw.clone() }
+    match raw {
+        "prolite" => "pro 100"
+        "pro" => "pro 200"
+        "promax" => "pro 500"
+        "self_serve_business_prolite" => "premium"
+        "self_serve_business_usage_based" | "enterprise_cbp_usage_based" | "enterprise_cbp_automation" | "hc_consumption" => "by usage"
+        "hc" | "ent26" | "law" | "finserv" => "enterprise"
+        _ => raw.replace("_", " ")
+    }
+}
+
 /// Whether Claude Code's `settings.json` has it pay by key: a key helper, a key in its
 /// environment, or a cloud provider.
 pub fn claude_uses_key(b: [u8]) -> bool {
@@ -54,6 +69,7 @@ pub fn claude_uses_key(b: [u8]) -> bool {
 pub fn claude_account(b: [u8], key_in_env: bool) -> Account {
     let a = Account { agent: .Claude }
     let tier = ""
+    let seat = ""
     let kind = ""
     let approved = false
     let console = false
@@ -64,6 +80,8 @@ pub fn claude_account(b: [u8], key_in_env: bool) -> Account {
             while o.next(b) is .Some(v) {
                 if v.is(b, "organizationType") { kind = v.str(b) }
                 else if v.is(b, "organizationRateLimitTier") { tier = v.str(b) }
+                // On a team each seat has a size of its own.
+                else if v.is(b, "userRateLimitTier") { seat = v.str(b) }
             }
         } else if f.is(b, "primaryApiKey") { console = is_set(b, f) }
         else if f.is(b, "customApiKeyResponses") {
@@ -75,7 +93,8 @@ pub fn claude_account(b: [u8], key_in_env: bool) -> Account {
     if kind.starts_with("claude_") {
         a.billing = .Subscription
         a.plan = kind[7..kind.len()].clone()
-        for x in ["5x", "20x"] { if tier.ends_with(x) { a.plan = "${a.plan} $x" } }
+        let size = if seat.len() > 0 { seat } else { tier }
+        for x in ["5x", "20x"] { if size.ends_with(x) { a.plan = "${a.plan} $x" } }
         return a
     }
     if console { a.billing = .ApiKey }
@@ -145,11 +164,11 @@ pub fn Engine.name_plan(mut e: Engine, p: PlanSeen) {
         if a.agent != p.agent { continue }
         if a.billing is .ApiKey || p.at_ms < a.named_ms { return }
         a.billing = .Subscription
-        a.plan = p.plan.clone()
+        a.plan = plan_label(p.agent, p.plan)
         a.named_ms = p.at_ms
         return
     }
-    e.accounts.push(Account { agent: p.agent, billing: .Subscription, plan: p.plan.clone(), named_ms: p.at_ms })
+    e.accounts.push(Account { agent: p.agent, billing: .Subscription, plan: plan_label(p.agent, p.plan), named_ms: p.at_ms })
 }
 
 pub fn Engine.billing(e: Engine, agent: Agent, provider: str) -> Billing {

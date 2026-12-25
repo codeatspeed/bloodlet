@@ -66,7 +66,7 @@ pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
 fn config_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("XDG_CONFIG_HOME") {
         .Some(d) if d.len() > 0 => "$d/bloodlet"
-        _ => "${std.sys.Env.var("HOME") ?? ""}/.config/bloodlet"
+        _ => "${home_dir()}/.config/bloodlet"
     }
 }
 
@@ -89,7 +89,9 @@ fn load_pricing() -> Pricing needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 /// file, bloodlet's own.
 fn update_prices(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let cmd = std.sys.command("curl")
-    for a in ["-fsSL", "--compressed", "--proto", "=https", "--max-time", "60", PRICE_URL] { std.sys.arg(mut cmd, a) }
+    // The curl that comes with Windows may be built without compression, and then refuses the flag.
+    if !(std.os.target() is .Windows) { std.sys.arg(mut cmd, "--compressed") }
+    for a in ["-fsSL", "--proto", "=https", "--max-time", "60", PRICE_URL] { std.sys.arg(mut cmd, a) }
     let got = try { std.sys.run_bytes(cmd, 67_108_864)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodlet: curl is needed to fetch prices, and could not be run"); return 1 } }
     if !(got.status is .Code { code: 0 }) { std.sys.Stdio.eprintln("bloodlet: could not fetch the prices: ${std.text.from_utf8_lossy(got.stderr.view_of()).trim()}"); return 1 }
     let prices = listed_prices(got.stdout.view_of(), Pricing.known().rows)

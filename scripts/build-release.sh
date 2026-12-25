@@ -3,7 +3,8 @@
 #
 #   scripts/build-release.sh [linux-x64] [linux-arm64] [darwin-arm64] [darwin-x64]
 #
-# With no arguments it builds all four. `blood` and clang/lld 18 or later must be on PATH. On a Mac
+# With no arguments it builds all four; .github/workflows/windows.yml builds the one for Windows,
+# which needs Microsoft's libraries. `blood` and clang/lld 18 or later must be on PATH. On a Mac
 # the darwin targets need only the Xcode command line tools, and use Apple's linker. Also set:
 #   MUSL_X64     a musl sysroot for x86-64          (linux-x64)
 #   MUSL_ARM64   a musl sysroot for arm64           (linux-arm64)

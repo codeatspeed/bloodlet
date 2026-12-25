@@ -76,12 +76,12 @@ test "OpenCode: later looks report only what is new, and finish what was running
         add_message(mut db, "m1", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
         let o = OpenCode { path: path.clone() }
         let sink = Sink {}
-        o.poll(NOW - DAY_MS, NOW, mut sink)
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW, mut sink) }
         assert sink.events.len() == 1
         sink.events.clear()
         add_message(mut db, "m2", "s1", "{\"role\":\"assistant\",\"modelID\":\"claude-opus-5-6\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1798124403000}}")?
         add_part(mut db, "p9", "m2", "s1", OC_RUNNING)?
-        o.poll(NOW - DAY_MS, NOW + 600, mut sink)
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 600, mut sink) }
         assert o.trouble == ""
         assert sink.events.len() == 1
         assert sink.events[0].kind is .Call && sink.events[0].tool_target == "/p/a.ts"
@@ -90,7 +90,7 @@ test "OpenCode: later looks report only what is new, and finish what was running
         sql(mut db, "update part set data = '$finished' where id = 'p9'")?
         let done = oc_turn_json(7, 3, "0.1", ",\"completed\":1798124404000")
         sql(mut db, "update message set data = '$done' where id = 'm2'")?
-        o.poll(NOW - DAY_MS, NOW + 1200, mut sink)
+        provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 1200, mut sink) }
         assert sink.events.len() == 2
         assert sink.events[0].kind is .Result && sink.events[0].is_error && sink.events[0].error_sig == "no match"
         assert sink.events[1].kind is .Turn && sink.events[1].tokens_in == 7
@@ -109,8 +109,10 @@ test "read-only: a live write-ahead log is read whole, no file beside it changes
         sql(mut db, "insert into session values ('s1', null, '/home/me/web', $NOW)")?
         add_message(mut db, "m1", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
         add_part(mut db, "p1", "m1", "s1", OC_FAILED_BASH)?
-        assert std.sys.Fs.stat("$path-wal")?.len > 0 && std.sys.Fs.exists("$path-shm")?
-        let index = std.sys.Fs.read("$path-shm")?
+        // Blood's SQLite keeps no index on Windows; scripts/smoke.sh reads one that SQLite made there.
+        let indexed = !(std.os.target() is .Windows)
+        assert std.sys.Fs.stat("$path-wal")?.len > 0 && std.sys.Fs.exists("$path-shm")? == indexed
+        let index: Vec<u8> = if indexed { std.sys.Fs.read("$path-shm")? } else { [] }
         let log = std.sys.Fs.read("$path-wal")?
         let o = OpenCode { path: path.clone() }
         let sink = Sink {}
@@ -124,7 +126,7 @@ test "read-only: a live write-ahead log is read whole, no file beside it changes
             o.poll(NOW - DAY_MS, NOW + 600, mut sink)
             assert o.trouble == "" && sink.events.len() == 3
         }
-        assert std.sys.Fs.read("$path-shm")? == index && std.sys.Fs.read("$path-wal")? == log
+        assert std.sys.Fs.exists("$path-shm")? == indexed && (!indexed || std.sys.Fs.read("$path-shm")? == index) && std.sys.Fs.read("$path-wal")? == log
         // OpenCode was never kept from writing, and what it wrote is seen.
         add_message(mut db, "m2", "s1", oc_turn_json(7, 3, "0.1", ",\"completed\":1798124404000"))?
         provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW + 1200, mut sink) }
@@ -145,12 +147,14 @@ test "read-only: every way to change a file is refused" {
             assert (try std.sys.Fs.rename(path, "$path.b")) is .Err(_)
             assert (try std.sys.Fs.make_dir_all("$path.d/e")) is .Err(_)
             assert (try std.sys.Fs.remove_tree(path)) is .Err(_)
-            for how in [std.sys.OpenHow.ReadWrite, std.sys.OpenHow.Truncate, std.sys.OpenHow.Append] {
+            for how in [std.sys.OpenHow.WriteOnly, .WriteOnlyNoFollow, .ReadWrite, .ReadWriteCreate, .ReadWriteCreateNoFollow, .ReadCreate, .Truncate, .Append, .CreateNew, .ReadWriteNoFollow, .ReadWriteCreateNew, .ReadWriteCreateTrunc] {
                 match (try std.sys.Fs.open(path, how)) { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }, .Err(_) => () }
             }
             assert std.sys.Fs.read_text(path)? == "kept"
+            // How the accounts are read.
+            assert std.sys.Fs.read_regular_bounded(path, 100)?.len() == 4
         }
-        assert std.sys.Fs.list(std.path.parent(path)?)?.len() == 1
+        assert std.sys.Fs.list(dir.path())?.len() == 1
     }
 }
 

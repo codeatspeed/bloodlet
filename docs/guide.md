@@ -9,7 +9,17 @@ curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 This puts one file in `~/.local/bin`. To uninstall, delete it. Set `BLOODLET_DIR` to put it elsewhere, or
 `BLOODLET_VERSION` to choose a release.
 
-To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.20 and clang:
+On Windows, in PowerShell:
+
+```powershell
+irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
+```
+
+This puts one file in `%LOCALAPPDATA%\Programs\bloodlet`, and prints the command that adds it to your `PATH`.
+In this guide `~` is your user folder, such as `C:\Users\you`. If your agents run inside WSL, use the Linux
+version there.
+
+To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.22 and clang:
 
 ```sh
 git clone https://github.com/codeatspeed/bloodlet && cd bloodlet
@@ -17,7 +27,7 @@ blood pkg fetch
 BLOOD_CPU=generic blood build --release -o bloodlet
 ```
 
-Without `BLOOD_CPU=generic` the binary needs a processor with AVX2.
+On Windows it also needs the Visual Studio C++ build tools. Without `BLOOD_CPU=generic` the binary needs a processor with AVX2.
 
 ## First run
 
@@ -49,6 +59,34 @@ have cost at API prices. Only the first kind counts in `billed today`.
 
 From the sign-in files it takes the plan and the type of sign-in. They also hold tokens and keys, which it
 never keeps, shows or sends.
+
+### Which plan, and how full
+
+The percentage is the provider's own, and it is already a share of **your** plan: 40% is 40% whether you pay
+$20 or $200 a month. Bloodlet doesn't need to know the size of a plan to show it. The size is a label, read from
+the same local files:
+
+| Agent | What it says there | Shown as |
+| --- | --- | --- |
+| Claude Code | Pro | `pro` |
+| | Max, with its multiple | `max 5x`, `max 20x` |
+| | Team or Enterprise, with the multiple of your seat if it has one | `team`, `team 5x`, `enterprise` |
+| Codex CLI | `plus` | `plus` |
+| | `prolite`, `pro`, `promax` | `pro 100`, `pro 200`, `pro 500`, as Codex itself names them |
+| | anything else, such as `free`, `go` or `business` | the same word |
+
+A plan newer than your release keeps the name its provider gave it, and its percentages are still right.
+
+- **Between two reports** the figure is an estimate. Once a report says at least 5%, Bloodlet divides what you
+  spent by it to learn what a percent costs on your plan. Before that it starts from a guess for the plan's
+  size, which you can [set yourself](#prices).
+- **`as of 3h ago`** means the last report is over an hour old. A new one comes when you
+  use the agent. Bloodlet never asks the provider itself.
+- **`one model 82%`** means a weekly limit on a single model is fuller than your overall one, and will run
+  out first.
+- **Usage elsewhere**, on another computer or in the browser, is missing until the next report counts it.
+- **OpenCode** saves that you signed in with a subscription, but not which one or how full it is, so it says
+  `quota unknown`. Antigravity saves neither.
 
 ## Keys
 
@@ -127,7 +165,8 @@ bloodlet --once | jq -r '.sessions[] | select(.alerts != []) | "\(.agent) \(.pro
 ```
 
 `agents` has the meters: `billing` is `subscription`, `api_key` or `unknown`, `amounts` says whether its dollars are
-`billed` or `at_api_prices`, and `quota` is `null` when no provider reported one. `sessions` have their tokens,
+`billed` or `at_api_prices`, and `quota` is `null` when no provider reported one. In it, `seven_day_model` is the
+fullest weekly limit on a single model, if there is one, and `reported_at_ms` is when the provider last spoke. `sessions` have their tokens,
 cost, status, live alerts and subagents. `loading` is `true` until the first read of your logs is done.
 
 `schema` is 2 since version 0.2. `totals.billed_today_usd` replaced the old total, which added up money and

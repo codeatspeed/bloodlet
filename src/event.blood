@@ -69,7 +69,7 @@ pub struct AgentEvent {
 
 /// What a provider says about the subscription window, as opposed to our own arithmetic.
 @derive(Copy)
-pub struct QuotaReport { agent: Agent, five_hour_pct: f64, five_hour_resets_ms: i64, week_pct: f64, week_resets_ms: i64, at_ms: i64 }
+pub struct QuotaReport { agent: Agent, five_hour_pct: f64, five_hour_resets_ms: i64, week_pct: f64, week_resets_ms: i64, at_ms: i64, model_pct: f64 = -1.0, model_resets_ms: i64 = 0 }
 
 /// Where adapters put what they find.
 pub struct Sink { events: Vec<AgentEvent> = [], quotas: Vec<QuotaReport> = [], accounts: Vec<Account> = [], plans: Vec<PlanSeen> = [] }
@@ -190,13 +190,15 @@ pub fn tool_class(name: str) -> ToolClass {
     }
 }
 
-/// The last part of a path: a project's name.
+priv fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
+
+/// The last part of a path, Windows' too: a project's name.
 pub fn basename(path: str) -> str {
     let end = path.len()
     let b: [u8] = path
-    while end > 1 && b[end - 1] == '/' { end -= 1 }
+    while end > 1 && is_slash(b[end - 1]) { end -= 1 }
     let start = end
-    while start > 0 && b[start - 1] != '/' { start -= 1 }
+    while start > 0 && !is_slash(b[start - 1]) { start -= 1 }
     if start == end { path.clone() } else { path[start..end].clone() }
 }
 

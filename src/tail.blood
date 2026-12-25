@@ -19,6 +19,16 @@ pub struct Places {
     claude_key: bool = false
 }
 
+/// The user's own directory; Windows has another name for it.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() is .Windows {
+        let w = std.sys.Env.var("USERPROFILE") ?? ""
+        if w.len() > 0 { return w.replace("\\", "/") }
+    }
+    h
+}
+
 priv fn add_home(mut p: Places, home: str) {
     p.claude.push("$home/.claude/projects")
     p.claude_state.push("$home/.claude.json")
@@ -40,7 +50,8 @@ pub fn find_places(wsl: bool) -> Places needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("CODEX_HOME") is .Some(d) { if d.len() > 0 { p.codex.push("$d/sessions"); p.codex_auth.push("$d/auth.json") } }
     if std.sys.Env.var("OPENCODE_DB") is .Some(d) { if d.len() > 0 { p.opencode.push(d.clone()) } }
     if std.sys.Env.var("ANTIGRAVITY_HOME") is .Some(d) { if d.len() > 0 { p.antigravity.push(d.clone()) } }
-    if std.sys.Env.var("HOME") is .Some(h) { if h.len() > 0 { add_home(mut p, h) } }
+    let home = home_dir()
+    if home.len() > 0 { add_home(mut p, home) }
     p.claude_key = (std.sys.Env.var("ANTHROPIC_API_KEY") ?? "").len() > 0
     // A workspace may keep its own.
     if std.sys.Env.var("PWD") is .Some(d) { if d.len() > 0 { p.antigravity.push("$d/.antigravity") } }
@@ -344,6 +355,18 @@ pub fn claude_quota(b: [u8]) -> Option<QuotaReport> fails { std.json.Bad } {
     }
     if all.opt_field("seven_day")? is .Some(w) {
         if w.kind()? is .Object { q.week_pct = w.f64_or("utilization_precise", w.f64_or("utilization", 0.0)?)?; q.week_resets_ms = parse_ms(w.str_or("resets_at", "")?) }
+    }
+    // Some models have a weekly limit of their own, which can run out first. Keep the fullest.
+    if all.opt_field("limits")? is .Some(limits) {
+        let raw = limits.raw()?
+        let each = Walk.new(raw, 0)
+        while each.next(raw) is .Some(l) {
+            if raw[l.from] != '{' { continue }
+            let c = std.json.Cursor.new(l.value(raw))
+            if c.str_or("kind", "")? != "weekly_scoped" { continue }
+            let pct = c.f64_or("percent_precise", c.f64_or("percent", 0.0)?)?
+            if pct > q.model_pct { q.model_pct = pct; q.model_resets_ms = parse_ms(c.str_or("resets_at", "")?) }
+        }
     }
     .Some(q)
 }

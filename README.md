@@ -21,9 +21,16 @@ an API key. It never sits between an agent and its provider, and it cannot write
 curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 ```
 
-For Linux (x64 and arm64) and macOS 15 or later. [The script](site/public/install.sh) downloads one file from the
+On Windows, in PowerShell:
+
+```powershell
+irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
+```
+
+For Linux (x64 and arm64), macOS 15 or later (Apple silicon and Intel), and 64-bit Windows 10 or later. The script
+([sh](site/public/install.sh), [PowerShell](site/public/install.ps1)) downloads one file from the
 [latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
-`~/.local/bin`. It is not on npm yet.
+`~/.local/bin`, or `%LOCALAPPDATA%\Programs\bloodlet` on Windows. It is not on npm yet.
 
 ```sh
 bloodlet --demo  # 15 seconds of a simulated runaway loop; reads none of your logs
@@ -31,7 +38,7 @@ bloodlet         # your own agents
 ```
 
 At the top is a meter per agent, like htop's for processors. On a subscription it shows how much of the 5-hour
-and 7-day limits is used, on an API key today's dollars. A `~` before an amount means nobody bills you for it: it is
+and 7-day limits is used, as a share of [your own plan](docs/guide.md#which-plan-and-how-full), on an API key today's dollars. A `~` before an amount means nobody bills you for it: it is
 what the tokens would have cost at API prices. The two are never added up.
 
 ## Alerts
@@ -75,14 +82,15 @@ The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the
 
 ## Development
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.20 and clang on `PATH`.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.22 and clang on `PATH`.
 
 ```sh
 git clone https://github.com/codeatspeed/bloodlet && cd bloodlet
 blood pkg fetch                                        # once, for the libraries it uses
 blood check && blood test
 BLOOD_CPU=generic blood build --release -o bloodlet
-scripts/build-release.sh                               # the binaries for all four platforms
+scripts/build-release.sh                               # the binaries for Linux and macOS
+gh workflow run windows.yml                            # the one for Windows, built and tested there
 scripts/package-release.sh dist                        # the archives and checksums of a release
 node --test npm/shim.test.mjs
 scripts/prices.sh ./bloodlet                           # before a release: fresh prices

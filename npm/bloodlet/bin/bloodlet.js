@@ -4,7 +4,7 @@
 const { spawn } = require("node:child_process");
 const { chmodSync } = require("node:fs");
 
-const SUPPORTED = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
+const SUPPORTED = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "win32-x64"];
 const platform = `${process.platform}-${process.arch}`;
 
 function fail(message) {
@@ -15,11 +15,10 @@ function fail(message) {
 function findBinary() {
   if (process.env.BLOODLET_BINARY) return process.env.BLOODLET_BINARY;
   if (!SUPPORTED.includes(platform)) {
-    const hint = process.platform === "win32" ? " On Windows, run it inside WSL with --wsl-win." : "";
-    fail(`no binary for ${platform}. Supported: ${SUPPORTED.join(", ")}.${hint}`);
+    fail(`no binary for ${platform}. Supported: ${SUPPORTED.join(", ")}.`);
   }
   try {
-    return require.resolve(`@bloodlet/${platform}/bin/bloodlet`);
+    return require.resolve(`@bloodlet/${platform}/bin/bloodlet${process.platform === "win32" ? ".exe" : ""}`);
   } catch {
     fail(
       `the package @bloodlet/${platform} is not installed.\n` +

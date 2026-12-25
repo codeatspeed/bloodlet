@@ -17,7 +17,7 @@ main() {
   case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=darwin ;;
-    *) fail "there is no build for $(uname -s). On Windows, use WSL." ;;
+    *) fail "there is no build for $(uname -s). On Windows, see https://codeatspeed.github.io/bloodlet/" ;;
   esac
   case "$(uname -m)" in
     x86_64 | amd64) cpu=x64 ;;

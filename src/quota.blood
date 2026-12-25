@@ -20,7 +20,21 @@ pub struct Gauge {
 }
 
 @derive(Copy)
-pub struct Quota { five: Option<Gauge> = .None, week: Option<Gauge> = .None }
+pub struct Quota {
+    five: Option<Gauge> = .None
+    week: Option<Gauge> = .None
+    /// The fullest weekly limit on a single model, where the provider has those.
+    model: Option<Gauge> = .None
+    /// When the provider last spoke.
+    at_ms: i64 = 0
+}
+
+/// The limit on one model, if that is the one that will run out first.
+pub fn Quota.tight_model(q: Quota) -> Option<Gauge> {
+    let .Some(m) = q.model else { return .None }
+    if q.week is .Some(w) { if w.pct >= m.pct { return .None } }
+    .Some(m)
+}
 
 priv const CALIBRATE_FROM_PCT: f64 = 5.0
 
@@ -45,7 +59,9 @@ pub fn Engine.quota(e: Engine, agent: Agent) -> Quota {
     for r in e.quotas {
         if r.agent != agent { continue }
         let row = e.book.find(agent, "")
+        let model: Option<Gauge> = if r.model_pct >= 0.0 && r.model_resets_ms > e.now_ms { .Some(Gauge { pct: r.model_pct, usd_per_pct: a.week / 100.0, resets_ms: r.model_resets_ms, reported: true }) } else { .None }
         return Quota {
+            model, at_ms: r.at_ms
             five: gauge(e.book, row, e.now_ms, FIVE_HOURS_MS, a.five_hour, r.five_hour_pct, r.five_hour_resets_ms, r.at_ms)
             week: gauge(e.book, row, e.now_ms, WEEK_MS, a.week, r.week_pct, r.week_resets_ms, r.at_ms)
         }

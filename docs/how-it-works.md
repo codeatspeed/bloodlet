@@ -17,8 +17,9 @@ At the start it lists the log files changed in the last 24 hours and reads them 
 goes. From then on it remembers how far it got in each file and reads only what was added. Half a line
 waits for its other half.
 
-OpenCode keeps a SQLite database instead. Bloodlet checks the file's size and time, opens it read-only when they
-change, reads the new rows and closes it again.
+OpenCode keeps a SQLite database instead. Bloodlet looks at the count of commits that SQLite keeps beside it, opens
+the database read-only when that moves, reads the new rows and closes it again. The files' sizes and times alone are no proof: the
+log is reused without growing, and a time can lag while a file is open.
 
 ## Read-only, enforced
 

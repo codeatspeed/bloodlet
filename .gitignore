@@ -9,4 +9,5 @@
 /bloodlet
 node_modules/
 /npm/*/bin/bloodlet
+/npm/*/bin/bloodlet.exe
 /dist/

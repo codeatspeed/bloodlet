@@ -16,16 +16,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - name: Install on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          BLOODLET_VERSION: ${{ inputs.version }}
+        run: |
+          Get-Content -Raw site\public\install.ps1 | Invoke-Expression
+          "$env:LOCALAPPDATA\Programs\bloodlet" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          pip install --quiet pywinpty==3.1.2
       - name: Install
+        if: runner.os != 'Windows'
         env:
           BLOODLET_VERSION: ${{ inputs.version }}
         run: |
           sh site/public/install.sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Run it
-        run: scripts/smoke.sh bloodlet
+        shell: bash
+        run: scripts/smoke.sh "$(command -v bloodlet)"

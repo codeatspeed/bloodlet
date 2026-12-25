@@ -79,6 +79,12 @@ priv fn codex_quota(r: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.
         else { q.week_pct = pct; q.week_resets_ms = resets }
     }
     let plan = r.opt_str("plan_type")? ?? ""
+    // Some models have a limit of their own, reported the same way under another name.
+    let own = r.opt_str("limit_id")? ?? "codex"
+    if own != "codex" {
+        if plan.len() > 0 { sink.plans.push(PlanSeen { agent: .Codex, plan, at_ms }) }
+        return
+    }
     if plan.len() > 0 { sink.plans.push(PlanSeen { agent: .Codex, plan, at_ms }) }
     if q.five_hour_pct >= 0.0 || q.week_pct >= 0.0 { sink.quotas.push(q) }
 }

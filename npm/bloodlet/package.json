@@ -34,6 +34,7 @@
     "@bloodlet/linux-x64": "0.2.0",
     "@bloodlet/linux-arm64": "0.2.0",
     "@bloodlet/darwin-arm64": "0.2.0",
-    "@bloodlet/darwin-x64": "0.2.0"
+    "@bloodlet/darwin-x64": "0.2.0",
+    "@bloodlet/win32-x64": "0.2.0"
   }
 }

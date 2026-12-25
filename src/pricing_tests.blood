@@ -119,11 +119,35 @@ test "how an agent pays is read from its own settings" {
     assert codex_account("{}").billing is .Unknown
 }
 
+test "each size of a plan is told apart, and one we have never heard of keeps its name" {
+    assert plan_label(.Codex, "plus") == "plus" && plan_label(.Codex, "prolite") == "pro 100" && plan_label(.Codex, "pro") == "pro 200" && plan_label(.Codex, "promax") == "pro 500"
+    assert plan_label(.Codex, "edu_plus") == "edu plus" && plan_label(.Codex, "something_new") == "something new"
+    // Claude's Pro is its small plan, OpenAI's is not.
+    assert plan_label(.Claude, "pro") == "pro" && tier_of("pro") is .Pro && tier_of("pro 100") is .Max && tier_of("pro 200") is .Ultra
+    let team = claude_account("{\"oauthAccount\":{\"organizationType\":\"claude_team\",\"organizationRateLimitTier\":\"default_raven\",\"userRateLimitTier\":\"default_claude_max_5x\"}}", false)
+    assert team.plan == "team 5x"
+    let big = claude_account("{\"oauthAccount\":{\"organizationType\":\"claude_max\",\"organizationRateLimitTier\":\"default_claude_max_20x\",\"userRateLimitTier\":null}}", false)
+    assert big.plan == "max 20x"
+}
+
+test "a weekly limit on one model shows when it will run out first" {
+    let r = claude_quota("{\"cachedUsageUtilization\":{\"fetchedAtMs\":$T0,\"utilization\":{\"seven_day\":{\"utilization\":30,\"resets_at\":\"2027-06-01T00:00:00Z\"},\"limits\":[{\"kind\":\"weekly_all\",\"percent\":30},{\"kind\":\"weekly_scoped\",\"percent\":82,\"resets_at\":\"2027-06-01T00:00:00Z\",\"scope\":{\"any\":1}},{\"kind\":\"weekly_scoped\",\"percent\":12,\"resets_at\":\"2027-06-01T00:00:00Z\"}]}}}")?
+    let .Some(q) = r else { assert false; return }
+    assert q.model_pct == 82.0
+    let e = Engine.new(Pricing.new(), T0)
+    e.report_quota(q)
+    let .Some(m) = e.quota(.Claude).tight_model() else { assert false; return }
+    assert close_to(m.pct, 82.0)
+    q.model_pct = 12.0
+    e.report_quota(q)
+    assert e.quota(.Claude).tight_model() is .None
+}
+
 test "Codex's logs name its plan, the newest line last, and a key beats an old plan" {
     let e = Engine.new(Pricing.new(), T0)
     e.name_plan(PlanSeen { agent: .Codex, plan: "pro", at_ms: 20 })
     e.name_plan(PlanSeen { agent: .Codex, plan: "plus", at_ms: 10 })
-    assert e.accounts.len() == 1 && e.accounts[0].plan == "pro" && e.accounts[0].billing is .Subscription
+    assert e.accounts.len() == 1 && e.accounts[0].plan == "pro 200" && e.accounts[0].billing is .Subscription
     e.set_account(Account { agent: .Codex, billing: .ApiKey })
     e.name_plan(PlanSeen { agent: .Codex, plan: "pro", at_ms: 30 })
     assert e.billing(.Codex, "") is .ApiKey

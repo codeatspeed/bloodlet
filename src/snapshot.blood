@@ -97,6 +97,10 @@ priv fn put_meter(mut o: std.bytes.Bytes, m: Meter) {
     put_gauge(mut o, "five_hour", m.quota.five)
     o.push_byte(',')
     put_gauge(mut o, "seven_day", m.quota.week)
+    o.push_byte(',')
+    put_gauge(mut o, "seven_day_model", m.quota.model)
+    o.push_byte(',')
+    put_int(mut o, "reported_at_ms", m.quota.at_ms)
     o.push_str("}}")
 }
 

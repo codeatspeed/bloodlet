@@ -7,7 +7,7 @@ priv struct OcSession { root: str, project: str, lane: u64 }
 
 pub struct OpenCode {
     path: str
-    /// Sizes and times of the database and its write-ahead log when last read.
+    /// What `oc_stamp` said when the database was last read.
     stamp: u64 = 0
     looked_ms: i64 = 0
     started: bool = false
@@ -33,27 +33,38 @@ pub const OPENCODE_POLL_MS: i64 = 500
 /// A message or call left unfinished by a crash is given up after this many newer ones.
 priv const OPEN_MAX: u64 = 64
 
-/// Two stats, cheap enough to run every poll; the database is opened only when they change.
+/// Mixes `len` bytes at `at` of a file into `h`. A file that isn't there adds nothing.
+priv fn hash_part(h: u64, path: str, at: u64, len: u64) -> u64 needs { std.sys.Fs } {
+    let part = std.bytes.Bytes.new()
+    try {
+        // `ReadOnlyFs` hides SQLite's index from `open`, which is how the library would ask for it.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Read, 0)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, at, len, mut part)?
+    } catch { std.sys.IoError { .. } => () }
+    hash_two(h, hash_bytes(part.view_of()))
+}
+
+priv fn hash_stat(h: u64, path: str) -> u64 needs { std.sys.Fs } {
+    hash_two(h, try { let s = std.sys.Fs.stat(path)?; hash_two(s.len, s.modified.ns.to_u64()) } catch { std.sys.IoError { .. } => 0 })
+}
+
+/// Changes with every commit, and is cheap enough to ask on every poll; the database is opened only
+/// then. Sizes and times are not proof: a log that starts over keeps its size, and a time may be
+/// coarse, or late while the file is still open, as on Windows. So this also reads SQLite's own counts
+/// of commits, in the header of its index and, for a database without one, in that of the database.
 priv fn oc_stamp(path: str) -> u64 needs { std.sys.Fs } {
-    let h: u64 = 1
-    for p in [path.clone(), "$path-wal"] {
-        let part = try { let s = std.sys.Fs.stat(p)?; hash_two(s.len, s.modified.ns.to_u64()) } catch { std.sys.IoError { .. } => 0 }
-        h = hash_two(h, part)
-    }
-    h
+    let h = hash_stat(hash_stat(1, path), "$path-wal")
+    hash_part(hash_part(h, "$path-shm", 0, 48), path, 24, 4)
 }
 
 /// Changes when OpenCode folds its log back into the database, or starts the log over. We take no
-/// lock to prevent that, so what was read across it may be a mix of old and new.
+/// lock to prevent that, so what was read across it may be a mix of old and new. The index says how
+/// much was folded back, and how much is about to be. The bytes between those two are its locks,
+/// which Windows lets nobody read.
 priv fn oc_epoch(path: str) -> u64 needs { std.sys.Fs } {
-    let main = try { let s = std.sys.Fs.stat(path)?; hash_two(s.len, s.modified.ns.to_u64()) } catch { std.sys.IoError { .. } => 0 }
-    let head = std.bytes.Bytes.new()
-    try {
-        let fd = std.sys.Fs.open("$path-wal", .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let _ = std.sys.Fs.read_at(fd, 0, 32, mut head)?
-    } catch { std.sys.IoError { .. } => () }
-    hash_two(main, hash_bytes(head.view_of()))
+    let h = hash_part(hash_stat(1, path), "$path-wal", 0, 32)
+    hash_part(hash_part(h, "$path-shm", 96, 4), "$path-shm", 128, 4)
 }
 
 /// Reads what changed since the last look. `since_ms` leaves out sessions untouched for longer.

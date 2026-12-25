@@ -43,7 +43,7 @@ test("names the missing package", (t) => {
   assert.match(r.stderr, new RegExp(`@bloodlet/${platform} is not installed`));
 });
 test("explains unsupported platforms", (t) => {
-  assert.match(run(t, { prelude: pretend("win32", "x64") }).stderr, /no binary for win32-x64\. Supported: linux-x64.*WSL/);
+  assert.match(run(t, { prelude: pretend("win32", "arm64") }).stderr, /no binary for win32-arm64\. Supported: linux-x64.*win32-x64/);
   assert.match(run(t, { prelude: pretend("freebsd", "x64") }).stderr, /no binary for freebsd-x64/);
 });
 test("versions agree and every platform package is listed", () => {

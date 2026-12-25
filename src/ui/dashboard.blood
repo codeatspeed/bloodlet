@@ -211,15 +211,22 @@ priv fn paint_head(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layout
 /// Agents that fit beside the title.
 priv const METER_ROWS: u64 = 4
 priv const BAR_W: u64 = 10
+/// A provider's figure older than this says so.
+priv const OLD_REPORT_MS: i64 = 3_600_000
 
 priv fn gauge_ink(pct: f64, p: Palette) -> u32 { if pct >= 90.0 { p.alarm } else if pct >= 70.0 { p.warn } else { p.good } }
 
 priv fn burn_ink(burn: f64, p: Palette) -> u32 { if burn >= 0.5 { p.alarm } else if burn >= 0.1 { p.warn } else if burn > 0.0 { p.bright } else { p.faint } }
 
-/// The one figure that matters most about an agent, for where there is room for no more.
-priv fn meter_word(m: Meter, p: Palette) -> (str, u32) {
-    if m.quota.five is .Some(g) { return ("${percent(g.pct, 0)} of 5h", gauge_ink(g.pct, p)) }
-    if m.quota.week is .Some(g) { return ("${percent(g.pct, 0)} of 7d", gauge_ink(g.pct, p)) }
+/// The one figure that matters most about an agent, for where there is room for no more: the
+/// 5-hour limit, unless another is filling up and will be reached first.
+pub fn meter_word(m: Meter, p: Palette) -> (str, u32) {
+    let pct: f64 = -1.0
+    let of = ""
+    if m.quota.five is .Some(g) { pct = g.pct; of = "5h" }
+    if m.quota.week is .Some(g) { if of.len() == 0 || (g.pct > pct && g.pct >= 70.0) { pct = g.pct; of = "7d" } }
+    if m.quota.model is .Some(g) { if g.pct > pct && g.pct >= 70.0 { pct = g.pct; of = "one model" } }
+    if of.len() > 0 { return ("${percent(pct, 0)} of $of", gauge_ink(pct, p)) }
     (spend_text(m.today, m.billing), if m.burn > 0.0 { burn_ink(m.burn, p) } else { p.dim })
 }
 
@@ -268,7 +275,11 @@ priv fn paint_meters(mut g: terminal.Grid, x: u64, meters: Vec<Meter>, now_ms: i
             left(mut g, from, i, 5, text, bold(ink(tone)))
             at = from + 6
         }
-        if m.quota.five is .Some(q) { if q.resets_ms > now_ms && at + 13 < g.cols && w >= 74 { left(mut g, at, i, g.cols, "resets ${span_text(q.resets_ms - now_ms)}", ink(p.faint)) } }
+        if w < 74 || at + 13 >= g.cols { continue }
+        // Room for one more thing: what is most worth knowing.
+        if m.quota.tight_model() is .Some(q) { left(mut g, at, i, g.cols, "one model ${percent(q.pct, 0)}", ink(gauge_ink(q.pct, p))) }
+        else if now_ms - m.quota.at_ms > OLD_REPORT_MS { left(mut g, at, i, g.cols, "as of ${span_text(now_ms - m.quota.at_ms)} ago", ink(p.faint)) }
+        else if m.quota.five is .Some(q) { if q.resets_ms > now_ms { left(mut g, at, i, g.cols, "resets ${span_text(q.resets_ms - now_ms)}", ink(p.faint)) } }
     }
     if meters.len() > shown { left(mut g, x, shown, g.cols, "and ${meters.len() - shown} more", ink(p.faint)) }
 }

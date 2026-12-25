@@ -7,7 +7,7 @@ for (const pre of document.querySelectorAll<HTMLPreElement>(".text pre, pre[data
   pre.replaceWith(box);
   box.append(pre, button);
   button.addEventListener("click", async () => {
-    const text = pre.textContent!.replace(/^\$ /gm, "").trimEnd() + "\n";
+    const text = pre.textContent!.replace(/^[$>] /gm, "").trimEnd() + "\n";
     button.textContent = await navigator.clipboard.writeText(text).then(() => "Copied", () => "Select to copy");
     setTimeout(() => (button.textContent = "Copy"), 1800);
   });

@@ -1,0 +1,107 @@
+# Builds the Windows binary, tests it on Windows, and keeps it for the release. The other binaries are
+# built by scripts/build-release.sh; this one needs Microsoft's libraries to link.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.22
+  BLOOD_SHA256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+  # Blood's default x86-64 baseline needs AVX2; `generic` runs on every x86-64 machine.
+  BLOOD_CPU: generic
+
+jobs:
+  windows:
+    name: ${{ matrix.task }}
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [build, test]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ((Get-FileHash $zip).Hash -ne $env:BLOOD_SHA256) { throw 'wrong checksum' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $exe = Get-ChildItem -Recurse "$env:RUNNER_TEMP\blood" -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+          & $exe.FullName --version
+          & "$env:ProgramFiles\LLVM\bin\clang.exe" --version
+          & $exe.FullName pkg fetch
+      - name: Build
+        if: matrix.task == 'build'
+        shell: pwsh
+        env:
+          # Blood links to VCRUNTIME140.dll, which comes with Visual Studio's redistributable and not
+          # with Windows. The linker looks at these libraries first, so that part goes into the binary.
+          LINK: libcmt.lib libvcruntime.lib /NODEFAULTLIB:libucrt.lib
+        run: |
+          New-Item -ItemType Directory -Force npm\win32-x64\bin | Out-Null
+          blood build --release --target x86_64-pc-windows-msvc -o npm\win32-x64\bin\bloodlet.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item npm\win32-x64\bin\bloodlet.exe | Format-List Length
+          $needs = llvm-readobj --coff-imports npm\win32-x64\bin\bloodlet.exe | Select-String 'Name: (.*\.dll)' | ForEach-Object { $_.Matches.Groups[1].Value }
+          "Needs: $needs"
+          if (-not $needs -or $needs -match 'vcruntime|msvcp') { throw 'it needs a DLL that is not part of Windows' }
+      - uses: actions/upload-artifact@v7
+        if: matrix.task == 'build'
+        with:
+          name: bloodlet-win32-x64
+          path: npm/win32-x64/bin/bloodlet.exe
+      - name: Run it
+        if: matrix.task == 'build'
+        shell: bash
+        env:
+          SCREEN: screen.ansi
+        run: |
+          pip install --quiet pywinpty==3.1.2
+          scripts/smoke.sh "$PWD/npm/win32-x64/bin/bloodlet.exe"
+      - uses: actions/upload-artifact@v7
+        if: matrix.task == 'build'
+        with:
+          name: screen
+          path: screen.ansi
+      # The installer, with downloads that come from this build: once as it should be, and once damaged.
+      - name: Install it
+        if: matrix.task == 'build'
+        shell: pwsh
+        run: |
+          $dist = "$env:RUNNER_TEMP\dist"; New-Item -ItemType Directory $dist | Out-Null
+          Compress-Archive npm\win32-x64\LICENSE, npm\win32-x64\bin\bloodlet.exe "$dist\bloodlet-windows-x64.zip"
+          "$((Get-FileHash "$dist\bloodlet-windows-x64.zip").Hash.ToLower())  bloodlet-windows-x64.zip" | Out-File -Encoding ascii "$dist\SHA256SUMS"
+          @'
+          $ErrorActionPreference = 'Stop'
+          function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) { Copy-Item "$env:RUNNER_TEMP\dist\$(Split-Path -Leaf $Uri)" $OutFile }
+          $env:BLOODLET_DIR = "$env:RUNNER_TEMP\installed $($PSVersionTable.PSVersion.Major)"
+          Get-Content -Raw site\public\install.ps1 | Invoke-Expression
+          & "$env:BLOODLET_DIR\bloodlet.exe" --version
+          Get-Content -Raw site\public\install.ps1 | Invoke-Expression
+          Remove-Item "$env:BLOODLET_DIR\bloodlet.exe"
+          Add-Content "$env:RUNNER_TEMP\dist\bloodlet-windows-x64.zip" 'x'
+          $refused = $false
+          try { Get-Content -Raw site\public\install.ps1 | Invoke-Expression } catch { $refused = "$_" -match 'checksum' }
+          if (-not $refused -or (Test-Path "$env:BLOODLET_DIR\bloodlet.exe")) { throw 'a damaged download was installed' }
+          'refused a damaged download'
+          '@ | Set-Content "$env:RUNNER_TEMP\try.ps1"
+          Copy-Item "$dist\bloodlet-windows-x64.zip" "$dist\good.zip"
+          foreach ($shell in 'powershell', 'pwsh') {
+            Copy-Item -Force "$dist\good.zip" "$dist\bloodlet-windows-x64.zip"
+            & $shell -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\try.ps1"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Test
+        if: matrix.task == 'test'
+        shell: pwsh
+        run: blood test
