@@ -91,6 +91,9 @@ pub struct Collector {
     next_open_ms: i64 = 0
     /// Which process shows which session.
     held: Vec<Hold> = []
+    /// The agents that ran when last listed, and when to list again.
+    running: Option<Vec<AgentProcess>> = .None
+    next_list_ms: i64 = 0
     /// Processes that are no agents.
     others: Set<u64> = Set.new()
     /// The last round left something unread.
@@ -114,6 +117,8 @@ priv const LINE_MAX: u64 = 134_217_728
 priv const SCAN_EVERY_MS: i64 = 2_000
 /// How often to ask which sessions are still open.
 priv const OPEN_EVERY_MS: i64 = 1_000
+/// How often to list all processes. In between, only the agents' own are looked at.
+pub const LIST_EVERY_MS: i64 = 3_000
 priv const HOT_MS: i64 = 600_000
 
 pub fn Collector.new(move places: Places, window_ms: i64) -> Collector { Collector { places: move places, window_ms } }
@@ -305,8 +310,9 @@ pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u
     if now_ms >= c.next_open_ms || (done && c.unsure) {
         if open_sessions(.Claude, c.places.claude) is .Some(ids) { e.mark_open(.Claude, ids) }
         let t0 = std.sys.Clock.now()
-        let running: Option<Vec<AgentProcess>> = if c.places.elsewhere || !e.sessions.any({ s => s.agent != .Claude }) { .None } else { Processes.agents(now_ms, mut c.others) }
+        if !c.places.elsewhere && e.sessions.any({ s => s.agent != .Claude }) { look_at_processes(mut c, now_ms) }
         let took_ms = ((std.sys.Clock.now() - t0) / 1_000_000).to_i64()
+        let running = c.running.clone()
         let served = false
         if running is .Some(all) { served = all.any({ p => p.agent == .Codex && p.background }) }
         if served { if running is .Some(all) { e.match_processes(mut c.held, .Codex, all) } }
@@ -321,6 +327,15 @@ pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u
     }
     c.unsure = !done
     !done
+}
+
+/// Lists the agents' processes if it is time to, or if one of them has ended.
+priv fn look_at_processes(mut c: Collector, now_ms: i64) needs { Processes } {
+    let same = now_ms < c.next_list_ms
+    if c.running is .Some(all) { for p in all { if same && !Processes.runs(p.pid) { same = false } } }
+    if same { return }
+    c.running = Processes.agents(now_ms, mut c.others)
+    c.next_list_ms = now_ms + LIST_EVERY_MS
 }
 
 /// The file's text if it changed since last time.

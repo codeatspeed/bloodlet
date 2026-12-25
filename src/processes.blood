@@ -22,6 +22,8 @@ pub service Processes {
     /// The agents running as this user, or `None` when the system can't be asked. `others` is for
     /// remembering which processes are none of them.
     fn agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProcess>>
+    /// Whether a process is known to be still running, where asking that is cheaper than `agents`.
+    fn runs(pid: u64) -> bool
 }
 
 /// How each system is asked. Linux needs none of it, having `/proc`.
@@ -106,6 +108,8 @@ pub layer SystemProcesses: Processes needs { std.sys.Fs, SystemCalls } {
             _ => .None
         }
     }
+    // One that has ended, but whose parent hasn't noticed, still has a number and no folder.
+    fn runs(pid: u64) -> bool { std.os.target() is .Linux && (try std.sys.Fs.read_link("/proc/$pid/cwd")) is .Ok(_) }
 }
 
 // Linux
@@ -115,7 +119,7 @@ priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// Listing the processes is quick; reading the name of each is not. So one that was something else is
-/// only asked again every tenth time, in case it has become an agent since, as `exec` does.
+/// only asked again every fourth time, in case it has become an agent since, as `exec` does.
 priv fn linux_agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProcess>> needs { std.sys.Fs } {
     let all = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return .None }
     // Some systems hide it, or have none.
@@ -125,11 +129,11 @@ priv fn linux_agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProce
     let booted_ms = now_ms - up * 10
     let out: Vec<AgentProcess> = []
     let still: Set<u64> = Set.new()
-    let turn = (now_ms / 1000).to_u64()
+    let turn = (now_ms / LIST_EVERY_MS).to_u64()
     for d in all {
         if d.name.len() == 0 || d.name.byte(0) < '0' || d.name.byte(0) > '9' { continue }
         let pid = d.name.parse_u64() ?? 0
-        if (pid + turn) % 10 != 0 && others.contains(pid) { still.insert(pid); continue }
+        if (pid + turn) % 4 != 0 && others.contains(pid) { still.insert(pid); continue }
         let dir = "/proc/${d.name}"
         let name = proc_text("$dir/comm").trim().clone()
         if agent_named(name) is .None { still.insert(pid); continue }

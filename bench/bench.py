@@ -237,9 +237,11 @@ def main():
         for i, b in enumerate(binaries):
             note(i, size=os.path.getsize(b) / 1e6)
             note(i, live_rss=screen(b, home, settle=2.0)["rss"])
-            if not a.quick:
-                note(i, idle_blood=screen(b, home, settle=2.0, watch=6.0)["cpu"])
-                note(i, idle_calm=screen(b, home, ["--no-gore"], settle=2.0, watch=6.0)["cpu"])
+        # Where the blood falls is left to chance, so one look says little.
+        for _ in range(0 if a.quick else 5):
+            for i, b in enumerate(binaries):
+                note(i, idle_blood=screen(b, home, settle=2.0, watch=4.0)["cpu"])
+                note(i, idle_calm=screen(b, home, ["--no-gore"], settle=2.0, watch=4.0)["cpu"])
     finally:
         if not a.keep:
             shutil.rmtree(root)
