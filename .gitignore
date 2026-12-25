@@ -9,4 +9,6 @@
 /bloodlet
 node_modules/
 /npm/bin/
+/npm/README.md
 /dist/
+__pycache__/

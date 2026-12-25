@@ -48,6 +48,10 @@ next to your agents, in a terminal of its own.
 It shows sessions touched in the last 24 hours. A session's status is `running` while it is busy and `idle`
 after two quiet minutes, until an alert replaces it.
 
+Close a Claude Code or Codex session and it leaves the list about a second later. `c` brings closed ones back, and
+what they spent stays in the meters. OpenCode and Antigravity don't note which sessions are open, so theirs stay
+in the list as `idle` until the day is over.
+
 ## The meters
 
 Each agent on the machine gets a line at the top. Bloodlet works out who pays for it:
@@ -107,6 +111,7 @@ A plan newer than your release keeps the name its provider gave it, and its perc
 | `/` or `F4` | Filter by agent, project, model or id; `Enter` keeps it, `Esc` clears it |
 | `t` or `F5` | Tree: show the subagents under each session |
 | `s` or `F6` | Sort by burn, total, cache, turns or latest |
+| `c` | Show or hide sessions that have closed |
 | `a` | Show past alerts |
 | `b` | Blood on or off |
 | `?` or `F1` | Help |
@@ -178,7 +183,7 @@ bloodlet --once | jq -r '.sessions[] | select(.alerts != []) | "\(.agent) \(.pro
 `agents` has the meters: `billing` is `subscription`, `api_key` or `unknown`, `amounts` says whether its dollars are
 `billed` or `at_api_prices`, and `quota` is `null` when no provider reported one. In it, `seven_day_model` is the
 fullest weekly limit on a single model, if there is one, and `reported_at_ms` is when the provider last spoke. `sessions` have their tokens,
-cost, status, live alerts and subagents. `loading` is `true` until the first read of your logs is done.
+cost, status (`running`, `idle`, `closed` or an alert), live alerts and subagents. Closed ones are included. `loading` is `true` until the first read of your logs is done.
 
 `schema` is 2 since version 0.2. `totals.billed_today_usd` replaced the old total, which added up money and
 subscriptions.

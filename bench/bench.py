@@ -120,7 +120,7 @@ def build_home(root, megabytes):
         d = "%s/.claude/projects/-w-old%d" % (home, i % 60)
         os.makedirs(d, exist_ok=True)
         p = "%s/old%d.jsonl" % (d, i)
-        open(p, "w").write("{}\n")
+        open(p, "w").write('{"type":"summary","summary":"old","leafUuid":"0"}\n')
         os.utime(p, (now / 1000 - 40 * 86400,) * 2)
     d = home + "/.codex/sessions/2026/12/25"
     os.makedirs(d)
@@ -261,4 +261,5 @@ def main():
         sys.exit("%d target(s) missed" % missed)
 
 
-main()
+if __name__ == "__main__":
+    main()

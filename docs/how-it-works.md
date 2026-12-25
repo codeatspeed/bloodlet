@@ -21,6 +21,11 @@ OpenCode keeps a SQLite database instead. Bloodlet looks at the count of commits
 the database read-only when that moves, reads the new rows and closes it again. The files' sizes and times alone are no proof: the
 log is reused without growing, and a time can lag while a file is open.
 
+Claude Code and Codex also keep a small file for each open session and remove it at the end: `~/.claude/sessions` and
+`~/.codex/thread-writer-locks`. Bloodlet looks there once a second to tell a closed session from a quiet one. It
+reads Claude Code's `.json` files, for the session's id and process, and only the names of Codex's files.
+On Linux it also checks that the process is still there, in case Claude Code crashed.
+
 ## Read-only, enforced
 
 Everything runs on top of a layer that refuses to create, change, rename, remove or lock a file, no matter which

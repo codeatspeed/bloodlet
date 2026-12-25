@@ -19,7 +19,7 @@ priv fn opencode_of(e: Engine) -> Session {
 
 test "demo: four sessions, and OpenCode idles at four cents a minute" {
     let e = demo_at(0)
-    assert e.visible(.Burn, "").len() == 4
+    assert e.visible(.Burn, "", false).len() == 4
     let o = opencode_of(e)
     let burn = o.burn(e.now_ms)
     assert burn > 0.0399 && burn < 0.0401
@@ -35,7 +35,7 @@ test "demo: at second five OpenCode burns $1.85 a minute in a REPEAT_FAIL loop, 
     let burn = o.burn(e.now_ms)
     assert burn > 1.8499 && burn < 1.8501
     assert e.bells == 1
-    assert e.sessions[e.visible(.Burn, "")[0]].agent is .OpenCode
+    assert e.sessions[e.visible(.Burn, "", false)[0]].agent is .OpenCode
 }
 
 test "demo: the loop holds its rate and its cost climbs to the end" {

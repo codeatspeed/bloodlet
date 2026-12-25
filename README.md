@@ -1,19 +1,21 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo.svg" alt="bloodlet" width="376">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="bloodlet" width="420">
+  </picture>
+</p>
 
-*⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.*
+<p align="center"><b>htop for AI coding agents.</b> See what each one is burning, live, and which is stuck in a loop.</p>
 
-**htop for AI coding agents.** See what each one is burning, live, and catch the one that is stuck in a loop.
+<p align="center"><a href="https://codeatspeed.github.io/bloodlet/">Website</a> · <a href="docs/guide.md">Guide</a> · <a href="docs/how-it-works.md">How it works</a> · <a href="https://www.npmjs.com/package/bloodlet">npm</a></p>
 
-Bloodlet follows the logs that Claude Code, OpenCode, Codex CLI and Google Antigravity already write.
-There is nothing to set up: it finds the agents on your machine, and whether each runs on a subscription or
-an API key. It never sits between an agent and its provider, and it cannot write to an agent's files.
+![OpenCode fails the same test again and again, and its session turns red as it burns $1.85 a minute](docs/demo.gif)
 
-![The demo: a meter for each agent, and OpenCode burning $1.85 a minute failing the same test again and again](assets/demo.png)
+Bloodlet follows the logs that Claude Code, OpenCode, Codex CLI and Google Antigravity already write. There is nothing
+to set up. It never sits between an agent and its provider, and it cannot write to an agent's files.
 
-**[Website](https://codeatspeed.github.io/bloodlet/)** · **[Guide](docs/guide.md)** · **[How it works](docs/how-it-works.md)**
+> [!WARNING]
+> ⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only. Expect rough edges.
 
 ## Install
 
@@ -21,31 +23,67 @@ an API key. It never sits between an agent and its provider, and it cannot write
 npm install -g bloodlet
 ```
 
-Or without Node.js:
+For Linux, macOS 15 or later, and 64-bit Windows 10 or later. [Without Node.js](#without-nodejs), one script does it too.
 
 ```sh
-curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
-```
-
-On Windows, in PowerShell:
-
-```powershell
-irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
-```
-
-For Linux (x64 and arm64), macOS 15 or later (Apple silicon and Intel), and 64-bit Windows 10 or later. The script
-([sh](site/public/install.sh), [PowerShell](site/public/install.ps1)) downloads one file from the
-[latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
-`~/.local/bin`, or `%LOCALAPPDATA%\Programs\bloodlet` on Windows.
-
-```sh
-bloodlet --demo  # 15 seconds of a simulated runaway loop; reads none of your logs
+bloodlet --demo  # a simulated runaway loop; reads none of your logs
 bloodlet         # your own agents
 ```
 
-At the top is a meter per agent, like htop's for processors. On a subscription it shows how much of the 5-hour
-and 7-day limits is used, as a share of [your own plan](docs/guide.md#which-plan-and-how-full), on an API key today's dollars. A `~` before an amount means nobody bills you for it: it is
-what the tokens would have cost at API prices. The two are never added up.
+## What it does
+
+**Catches loops.** The same command failing three times, an edit and an error going round in circles, or a prompt cache
+that stopped working. The session turns red, the terminal rings once, and you see what the loop has cost so far. The picture
+above shows one. [The exact rules](#alerts)
+
+**Knows how you pay.** It finds out for each agent whether you are on a subscription or an API key. A subscription shows how
+much of its limits is used, by your provider's own figures. A key shows dollars.
+
+![Meters for a Claude Max plan and a Codex plan, with the 5-hour and weekly limits as bars](docs/plans.png)
+
+**Shows what is open now.** A new turn appears a moment after it is logged. Close a Claude Code or Codex session and it
+leaves the list; press `c` to see it again.
+
+![A Claude Code session is closed and leaves the list, and c brings it back as closed](docs/close.gif)
+
+**Shows subagents.** `t` puts them under the session that started them, each with its own cost.
+
+![Pressing t lists the subagents of a session, and moving through them](docs/tree.gif)
+
+**Finds a session.** `/` filters by agent, project or model as you type.
+
+![Filtering the list by typing part of a project's name](docs/filter.gif)
+
+**Feeds your scripts.** `--once` prints everything as JSON, and `--json` keeps printing.
+
+```sh
+bloodlet --once | jq '.totals.billed_today_usd'
+```
+
+## Which agents
+
+| | Tokens and cost | Plan and limits | Notices a closed session |
+|---|---|---|---|
+| Claude Code | yes | Pro, Max 5x and 20x, Team, Enterprise | yes |
+| Codex CLI | yes | Plus and the Pro sizes | yes |
+| OpenCode | yes | that it is a subscription, not which | no, it says `idle` |
+| Antigravity | yes | no | no, it says `idle` |
+
+## Keys
+
+| Key | |
+|---|---|
+| `j` `k` | move through the sessions |
+| `t` | tree: subagents under their session |
+| `/` | filter |
+| `s` | sort by burn, total, cache, turns or latest |
+| `c` | show sessions that have closed |
+| `a` | past alerts |
+| `b` | the blood, on or off |
+| `?` | all keys |
+| `q` | quit |
+
+The [guide](docs/guide.md) has the rest: every limit it shows, your own prices, and the JSON format.
 
 ## Alerts
 
@@ -54,9 +92,6 @@ what the tokens would have cost at API prices. The two are never added up.
 | `REPEAT_FAIL` | `LOOP!` | The same tool call fails 3 times within 5 turns |
 | `THRASH` | `THRASH!` | The agent edits one file and hits the same error, 3 times over, within 10 turns |
 | `CACHE_BLEED` | `CACHE BLEED!` | At least 3 turns cost over $0.50 in 2 minutes with under 20% of the prompt cached |
-
-Each alert says what the loop has cost since it began, and rings the terminal bell once. Bloodlet only tells
-you: stopping the agent is up to you.
 
 ## Options
 
@@ -71,7 +106,36 @@ you: stopping the agent is up to you.
 | `--update-prices` | Fetches today's model prices with `curl` and exits. Nothing else uses the network |
 | `--wsl-win` | Also reads the logs of Windows users under `/mnt/c/Users` |
 
-The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the numbers.
+@@BENCH@@
+
+## How far to trust it
+
+- **Dollars are list prices times the tokens in the logs.** `~` marks what a subscription covers: it is what the tokens
+  would cost by API, not a bill. Claude Code doesn't log every request, so its real bill was about 5% higher in the one
+  session we compared.
+- **Limits are as fresh as the provider's last report.** Between reports Bloodlet estimates, and says so with a `~`.
+- **It sees this computer**, not your usage elsewhere.
+- **It only looks.** It never pauses or kills an agent. A layer inside refuses every write, whichever library asks.
+  Nothing is sent anywhere; only `--update-prices` uses the network, to fetch the price list from
+  [models.dev](https://models.dev).
+
+## Without Node.js
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
+```
+
+The script ([sh](site/public/install.sh), [PowerShell](site/public/install.ps1)) downloads one file from the
+[latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
+`~/.local/bin`, or `%LOCALAPPDATA%\Programs\bloodlet` on Windows. Agents that run inside WSL need the Linux version, in there.
 
 ## Layout
 
@@ -79,6 +143,7 @@ The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the
 |---|---|
 | `src/adapters/` | one file per agent, turning its logs into one kind of event |
 | `src/tail.blood` | finds the logs and follows them |
+| `src/open.blood` | tells a closed session from a quiet one |
 | `src/engine.blood`, `src/detector.blood` | sessions, spend over time, and the three alerts |
 | `src/readonly.blood` | the layer that refuses every write |
 | `src/account.blood`, `src/quota.blood` | who pays for each agent, and how much of a plan is used |
@@ -98,6 +163,7 @@ BLOOD_CPU=generic blood build --release -o bloodlet
 node --test npm/test.mjs                               # the npm launcher
 scripts/prices.sh ./bloodlet                           # before a release: fresh prices
 bench/bench.py ./bloodlet                              # speed and memory, against targets
+scripts/gifs.py ./bloodlet                             # the pictures in this file
 cd site && npm ci && npm run dev                       # the website
 ```
 

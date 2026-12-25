@@ -1,0 +1,77 @@
+/// Which sessions are still open. Claude Code and Codex keep a small file for each session that is,
+/// and remove it when the session ends. OpenCode and Antigravity leave no such trace, so theirs are
+/// never called closed.
+namespace bloodlet
+
+/// Far more than one of these files weighs.
+priv const MARK_MAX: u64 = 65_536
+
+/// The folder beside `logs` that holds an agent's marks: `~/.claude/projects` has `~/.claude/sessions`.
+priv fn beside(logs: str, name: str) -> str {
+    let cut = try { logs.rfind("/")? } catch { std.NotFound { .. } => return name.clone() }
+    "${logs[0..cut]}/$name"
+}
+
+/// The ids of an agent's open sessions, or `None` when one of its homes doesn't say: that version of
+/// the agent keeps no marks.
+pub fn open_sessions(agent: Agent, homes: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let told = false
+    for logs in homes {
+        if !is_dir(logs) { continue }
+        let dir = beside(logs, if agent is .Claude { "sessions" } else { "thread-writer-locks" })
+        let marks = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+        told = true
+        for m in marks {
+            if agent is .Codex { if m.name.ends_with(".lock") && !m.name.starts_with(".") { ids.push(m.name[0..m.name.len() - 5].clone()) }; continue }
+            // `<process>.json`. The `.key` files beside them are secrets, and stay unread.
+            if !m.name.ends_with(".json") { continue }
+            let text = try { std.sys.Fs.read_regular_bounded("$dir/${m.name}", MARK_MAX)? } catch { std.sys.IoError { .. } => continue }
+            if claude_mark(text.view_of()) is .Some(mark) { if !is_left_over(mark) { ids.push(mark.session.clone()) } }
+        }
+    }
+    if told { .Some(ids) } else { .None }
+}
+
+pub struct Mark { session: str, pid: i64, started: str, domain: str }
+
+pub fn claude_mark(b: [u8]) -> Option<Mark> {
+    try {
+        let c = std.json.Cursor.new(b)
+        .Some(Mark { session: c.str_or("sessionId", "")?, pid: c.i64_or("pid", 0)?, started: c.str_or("procStart", "")?, domain: c.str_or("pidDomain", "")? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// A process that crashed leaves its mark behind. On Linux `/proc` tells: the process is gone, or its
+/// number now belongs to one that started at another time. A mark from elsewhere, such as a container
+/// or Windows, is believed.
+fn is_left_over(m: Mark) -> bool needs { std.sys.Fs } {
+    if !m.domain.starts_with("linux:") || !is_dir("/proc") { return false }
+    let id = try { std.sys.Fs.read_regular_bounded("/etc/machine-id", 256)?.to_str()?.trim().clone() } catch { _ => return false }
+    if id.len() == 0 || !m.domain.contains(id) { return false }
+    let stat = try { std.sys.Fs.read("/proc/${m.pid}/stat")?.to_str()?.clone() } catch { _ => return true }
+    // The name of the program stands in brackets and may hold anything; the start is the 20th word after it.
+    let at = try { stat.rfind(")")? } catch { std.NotFound { .. } => return false }
+    let words = stat[at + 1..stat.len()].trim().split(" ")
+    m.started.len() > 0 && words.len() > 19 && words[19] != m.started
+}
+
+/// Marks the agent's sessions. One that was seen open and no longer is has closed; one never seen
+/// open has if it is quiet too, so a session is not hidden before its agent has marked it.
+pub fn Engine.mark_open(mut e: Engine, agent: Agent, ids: Vec<str>) {
+    for s in mut e.sessions {
+        if s.agent != agent { continue }
+        let open = ids.any({ id => id == s.id })
+        let was = s.closed
+        if open { s.seen_open = true; s.closed = false }
+        else if s.seen_open || e.now_ms - s.last_ms >= ACTIVE_MS { s.closed = true }
+        if s.closed != was { e.version += 1 }
+    }
+}
+
+/// Sessions of the last day that have closed.
+pub fn Engine.closed(e: Engine) -> u64 {
+    let n: u64 = 0
+    for s in e.sessions { if s.closed && s.last_ms >= e.now_ms - DAY_MS && s.turns > 0 { n += 1 } }
+    n
+}

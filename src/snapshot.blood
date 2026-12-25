@@ -28,11 +28,12 @@ pub fn Session.matches(s: Session, filter: str) -> bool {
 
 /// The sessions of the last day, as indexes into `e.sessions`, the highest `sort` first and the
 /// latest first among equals.
-pub fn Engine.visible(e: Engine, sort: SortKey, filter: str) -> Vec<u64> {
+/// Closed sessions are listed only when asked for.
+pub fn Engine.visible(e: Engine, sort: SortKey, filter: str, closed: bool) -> Vec<u64> {
     let keys: Vec<(f64, i64, u64)> = []
     for i in 0..e.sessions.len() {
         let s = e.sessions[i]
-        if s.last_ms < e.now_ms - DAY_MS || (s.turns == 0 && s.feed.len() == 0) || !s.matches(filter) { continue }
+        if s.last_ms < e.now_ms - DAY_MS || (s.turns == 0 && s.feed.len() == 0) || !s.matches(filter) || (s.closed && !closed) { continue }
         keys.push((rank(s, sort, e.now_ms), s.last_ms, i))
     }
     keys.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { b.1.cmp(a.1) } }
@@ -180,7 +181,7 @@ pub fn render_json(e: Engine, midnight_ms: i64, loading: bool, demo: bool, mut o
     o.push_byte(']')
     o.push_str(",\"sessions\":[")
     let first = true
-    for i in e.visible(.Burn, "") {
+    for i in e.visible(.Burn, "", true) {
         let s = e.sessions[i]
         let billing = e.billing_of(s)
         let five: Option<Gauge> = if billing is .Subscription { e.quota(s.agent).five } else { .None }

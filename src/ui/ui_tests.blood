@@ -127,7 +127,7 @@ test "the dashboard says what the spec asks, at a glance" {
     let g = terminal.new_grid(120, 36)
     a.paint(mut g)
     let s = screen(g)
-    for want in ["1 HEMORRHAGE ALERT", "wasted", "AGENT", "PROJECT", "MODEL", "STATUS", "TURNS", "CACHE %", "BURN/MIN", "TOTAL", "LOOP!", "$$1.85", "TOKEN BREAKDOWN", "Cache Read", "Tool Bloat", "LIVE TOOL FEED", "npm test -- webhooks/retry", "[/] Filter · [t] Tree · [s] Sort · [a] Alerts · [b] Blood · [?] Help · [q] Quit"] {
+    for want in ["1 HEMORRHAGE ALERT", "wasted", "AGENT", "PROJECT", "MODEL", "STATUS", "TURNS", "CACHE %", "BURN/MIN", "TOTAL", "LOOP!", "$$1.85", "TOKEN BREAKDOWN", "Cache Read", "Tool Bloat", "LIVE TOOL FEED", "npm test -- webhooks/retry", "[/] Filter · [t] Tree · [s] Sort · [c] Closed · [a] Alerts · [b] Blood · [?] Help · [q] Quit"] {
         assert s.contains(want)
     }
     let lines = s.lines()
@@ -233,6 +233,13 @@ test "keys: select, sort, alerts, help, quit" {
     assert a.ui.cursor(a.engine) == 0
     a.on_key('s', 0, 10)
     assert a.ui.sort is .Total
+    a.engine.sessions[0].closed = true
+    a.ui.refresh(a.engine, 10)
+    assert a.ui.rows.len() == 3
+    a.on_key('c', 0, 10)
+    a.ui.refresh(a.engine, 10)
+    assert a.ui.rows.len() == 4
+    a.engine.sessions[0].closed = false
     a.on_key('a', 0, 10)
     let g = terminal.new_grid(120, 36)
     a.paint(mut g)

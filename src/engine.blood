@@ -66,6 +66,9 @@ pub struct Session {
     unpriced: bool = false
     /// A price was guessed from the model's family.
     guessed: bool = false
+    /// The agent has said that this session is open, and since then that it is not.
+    seen_open: bool = false
+    closed: bool = false
 }
 
 /// An alert that has been raised, kept after it clears.
@@ -419,12 +422,13 @@ priv fn burn_of(turns: [TurnRec], now_ms: i64) -> f64 {
 
 pub fn Session.is_active(s: Session, now_ms: i64) -> bool {
     let quiet = now_ms - s.last_ms
+    if s.closed { return false }
     quiet < ACTIVE_MS || (s.pending > 0 && quiet < PENDING_MS)
 }
 
 /// The worst alarm on a session that is still going, or `None`.
 pub fn Session.alert(s: Session, now_ms: i64) -> Option<AlertKind> {
-    if now_ms - s.last_ms > ALARM_LIVE_MS { return .None }
+    if s.closed || now_ms - s.last_ms > ALARM_LIVE_MS { return .None }
     let worst: Option<AlertKind> = if s.bleed is .Some(b) { .Some(b.kind) } else { .None }
     for l in s.lanes {
         if l.alarm is .Some(a) { worst = .Some(match worst { .Some(w) => worse(w, a.kind), .None => a.kind }) }
@@ -452,12 +456,13 @@ pub fn Session.status(s: Session, now_ms: i64) -> Status {
 
 pub fn Session.status_label(s: Session, now_ms: i64) -> str {
     if s.alert(now_ms) is .Some(k) { return k.badge() }
-    if s.is_active(now_ms) { "running" } else { "idle" }
+    if s.closed { "closed" } else if s.is_active(now_ms) { "running" } else { "idle" }
 }
 
 /// How a subagent is doing, in one word.
 pub fn Session.lane_label(s: Session, li: u64, now_ms: i64) -> str {
     let l = s.lanes[li]
+    if s.closed { return "closed" }
     if now_ms - l.last_ms <= ALARM_LIVE_MS { if l.alarm is .Some(a) { return a.kind.badge() } }
     if now_ms - l.last_ms < ACTIVE_MS { "running" } else { "idle" }
 }

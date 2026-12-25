@@ -133,7 +133,7 @@ priv const TSP_ROWS: u64 = 100
 priv fn row_id(e: Engine, r: Row) -> str { let p = pick_of(e, r); if p.lane == 0 { "${p.key}" } else { "${p.key}.${p.lane}" } }
 
 priv fn sessions_props(u: Ui, e: Engine) -> str {
-    let o = "{\"cols\":[{\"id\":\"agent\",\"head\":\"Agent\",\"priority\":8},{\"id\":\"project\",\"head\":\"Project\",\"grow\":1,\"truncate\":\"middle\",\"priority\":9},{\"id\":\"model\",\"head\":\"Model\",\"priority\":1},{\"id\":\"recent\",\"head\":\"Status\",\"sortable\":true,\"priority\":7},{\"id\":\"turns\",\"head\":\"Turns\",\"align\":\"end\",\"sortable\":true,\"priority\":2},{\"id\":\"cache\",\"head\":\"Cache\",\"align\":\"end\",\"sortable\":true,\"priority\":3},{\"id\":\"burn\",\"head\":\"Burn/min\",\"align\":\"end\",\"sortable\":true,\"priority\":6},{\"id\":\"total\",\"head\":\"Total\",\"align\":\"end\",\"sortable\":true,\"priority\":5}],\"selectable\":true,\"empty\":\"${if u.filter.len() > 0 { "Nothing matches the filter" } else { "No agent has run in the last 24 hours" }}\",\"rows\":["
+    let o = "{\"cols\":[{\"id\":\"agent\",\"head\":\"Agent\",\"priority\":8},{\"id\":\"project\",\"head\":\"Project\",\"grow\":1,\"truncate\":\"middle\",\"priority\":9},{\"id\":\"model\",\"head\":\"Model\",\"priority\":1},{\"id\":\"recent\",\"head\":\"Status\",\"sortable\":true,\"priority\":7},{\"id\":\"turns\",\"head\":\"Turns\",\"align\":\"end\",\"sortable\":true,\"priority\":2},{\"id\":\"cache\",\"head\":\"Cache\",\"align\":\"end\",\"sortable\":true,\"priority\":3},{\"id\":\"burn\",\"head\":\"Burn/min\",\"align\":\"end\",\"sortable\":true,\"priority\":6},{\"id\":\"total\",\"head\":\"Total\",\"align\":\"end\",\"sortable\":true,\"priority\":5}],\"selectable\":true,\"empty\":\"${if u.filter.len() > 0 { "Nothing matches the filter" } else if !u.closed && e.closed() > 0 { "No session is open. Press c for closed ones" } else { "No agent has run in the last 24 hours" }}\",\"rows\":["
     for i in 0..std.num.min(u.rows.len(), TSP_ROWS) {
         let r = u.rows[i]
         let s = e.sessions[r.session]
@@ -143,7 +143,7 @@ priv fn sessions_props(u: Ui, e: Engine) -> str {
         if r.lane is .Some(li) {
             let v = s.lanes[li]
             let status = s.lane_label(li, e.now_ms)
-            let tone = if status == "running" { "success" } else if status == "idle" { "neutral" } else { "error" }
+            let tone = if status == "running" { "success" } else if status == "idle" || status == "closed" { "neutral" } else { "error" }
             let burn = v.burn(e.now_ms)
             let hits = if v.input == 0 { 0.0 } else { v.cache_read.to_f64() * 100.0 / v.input.to_f64() }
             o.push("\"agent\":\"\",\"project\":${js("└ ${if v.name.len() > 0 { v.name } else { "subagent" }}")},\"model\":${js(short_model(v.model))},\"recent\":{\"badge\":{\"text\":\"$status\",\"tone\":\"$tone\"}},\"turns\":\"${v.turn_no}\",\"cache\":\"${percent(hits, 1)}\",\"burn\":\"${if burn > 0.0 { spend_text(burn, bill) } else { "-" }}\",\"total\":\"${spend_text(v.cost, bill)}\"}}")
