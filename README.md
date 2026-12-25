@@ -18,6 +18,12 @@ an API key. It never sits between an agent and its provider, and it cannot write
 ## Install
 
 ```sh
+npm install -g bloodlet
+```
+
+Or without Node.js:
+
+```sh
 curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 ```
 
