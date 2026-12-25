@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo.svg" alt="bloodlet" width="420">
+  <img src="assets/logo.svg" alt="bloodlet" width="376">
 </picture>
 
 *⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.*
