@@ -1,0 +1,190 @@
+namespace bloodlet
+
+
+priv fn demo_app(real_ms: i64, gore: bool, plan: Plan) -> App {
+    let feed = Feed.demo(BASE)
+    let e = Engine.new(Pricing.new(), BASE)
+    let d = Demo.new(BASE)
+    let t: i64 = 0
+    while t < real_ms { d.play(mut e, t); t += 100 }
+    d.play(mut e, real_ms)
+    App { ui: Ui { plan, gore, demo: true }, engine: move e, feed: move feed }
+}
+
+/// Runs the blood for `seconds` on a screen of this size.
+priv fn bleed(mut a: App, cols: u64, rows: u64, seconds: u64) {
+    a.ui.refresh(a.engine, layout(cols, rows).count)
+    let f = a.flow(cols, rows)
+    for _ in 0..seconds * 25 { a.blood.step(0.04, f) }
+}
+
+priv fn is_moving(b: Blood) -> bool {
+    for i in 0..DROPS { if b.drops[i].alive { return true } }
+    for x in 0..POOL_COLS { if b.pool[x] > 0.0 { return true } }
+    false
+}
+
+priv fn screen(g: terminal.Grid) -> str {
+    let s = ""
+    for y in 0..g.rows { for x in 0..g.cols { s.push(terminal.cell_text(g, x, y)) }; s.push("\n") }
+    s
+}
+
+test "blood never changes a character, its colour or its weight: at most it stains the ground" {
+    for size in [(120u64, 36u64), (80u64, 24u64), (200u64, 60u64), (60u64, 15u64)] {
+        let (cols, rows) = size
+        let a = demo_app(9_000, true, .Api)
+        bleed(mut a, cols, rows, 6)
+        let glow = a.blood.pulse()
+        let clean = terminal.new_grid(cols, rows)
+        paint_dashboard(mut clean, a.ui, a.engine, glow)
+        let bloody = terminal.new_grid(cols, rows)
+        a.paint(mut bloody)
+        let stained: u64 = 0
+        let drawn: u64 = 0
+        for y in 0..rows {
+            for x in 0..cols {
+                let was = terminal.cell(clean, x, y)
+                let now = terminal.cell(bloody, x, y)
+                let glyph = terminal.unpack_glyph(was.a)
+                if glyph == ' ' || glyph == 0 { if now.a != was.a { drawn += 1 }; continue }
+                assert now.a == was.a
+                assert terminal.unpack_fg_raw(now.b) == terminal.unpack_fg_raw(was.b)
+                if now.b != was.b { stained += 1; assert terminal.unpack_bg_raw(now.b) == terminal.pack_color(terminal.hex_color(STAIN)) }
+            }
+        }
+        // The test means nothing unless blood was there to do harm.
+        assert drawn > 20
+    }
+}
+
+test "--no-gore draws no blood at all, and nothing but greys" {
+    let a = demo_app(9_000, false, .Api)
+    a.ui.refresh(a.engine, 10)
+    let plain = terminal.new_grid(120, 36)
+    paint_dashboard(mut plain, a.ui, a.engine, a.blood.pulse())
+    let g = terminal.new_grid(120, 36)
+    a.paint(mut g)
+    for y in 0..36u64 {
+        for x in 0..120u64 {
+            assert terminal.cell(g, x, y) == terminal.cell(plain, x, y)
+            let st = terminal.cell_style(g, x, y)
+            for c in [st.fg, st.bg] {
+                let terminal.Color.Rgb { r, g: green, b } = c else { continue }
+                assert std.num.max(std.num.max(r, green), b) - std.num.min(std.num.min(r, green), b) <= 2
+            }
+        }
+    }
+    assert screen(g).contains("LOOP!")
+}
+
+test "b switches the blood off and on at once" {
+    let a = demo_app(9_000, true, .Api)
+    bleed(mut a, 120, 36, 3)
+    assert is_moving(a.blood)
+    assert a.on_key('b', 0, 10)
+    assert !a.ui.gore && !is_moving(a.blood)
+    a.on_key('b', 0, 10)
+    assert a.ui.gore
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_only(mut b: Blood, f: Flow) { for _ in 0..500u64 { b.step(0.04, f) } }
+
+test "moving the blood allocates nothing" {
+    let b = Blood {}
+    step_only(mut b, Flow { burn: 1.85, wound: .Some(6), floor_y: 35, cols: 120 })
+    assert is_moving(b)
+}
+
+priv fn falling(b: Blood, from: Source) -> u64 {
+    let n: u64 = 0
+    for i in 0..DROPS { if b.drops[i].alive && b.drops[i].source == from { n += 1 } }
+    n
+}
+
+priv fn deepest(b: Blood) -> f64 { let top = 0.0; for x in 0..512u64 { top = std.num.max(top, b.pool[x]) }; top }
+
+test "blood follows the burn: a drip when idle, drops when active, a flood on a loop" {
+    let idle = Blood {}
+    for _ in 0..500u64 { idle.step(0.04, Flow { burn: 0.02, floor_y: 35, cols: 120 }); assert falling(idle, .Border) == 0 && falling(idle, .Wound) == 0 }
+    assert deepest(idle) == 0.0
+    let active = Blood {}
+    let most: u64 = 0
+    for _ in 0..500u64 { active.step(0.04, Flow { burn: 0.2, floor_y: 35, cols: 120 }); most = std.num.max(most, falling(active, .Border)) }
+    assert most > 0 && most < 6
+    let flood = Blood {}
+    for _ in 0..200u64 { flood.step(0.04, Flow { burn: 1.85, wound: .Some(6), floor_y: 35, cols: 120 }) }
+    assert falling(flood, .Wound) >= 8
+    assert deepest(flood) > 0.5
+    // Once the loop ends, the floor dries.
+    for _ in 0..1500u64 { flood.step(0.04, Flow { burn: 0.0, floor_y: 35, cols: 120 }) }
+    assert deepest(flood) == 0.0
+}
+
+test "the dashboard says what the spec asks, at a glance" {
+    let a = demo_app(5_000, true, .Api)
+    let g = terminal.new_grid(120, 36)
+    a.paint(mut g)
+    let s = screen(g)
+    for want in ["1 HEMORRHAGE ALERT", "TODAY", "CACHE", "AGENT", "PROJECT", "MODEL", "STATUS", "TURNS", "CACHE %", "BURN/MIN", "TOTAL", "LOOP!", "$$1.85", "TOKEN BREAKDOWN", "Cache Read", "Tool Bloat", "LIVE TOOL FEED", "npm test -- webhooks/retry", "[j/k] Select · [s] Sort · [a] Alerts · [b] Toggle Blood · [p] Plan Mode · [q] Quit"] {
+        assert s.contains(want)
+    }
+    let lines = s.lines()
+    // The worst burner is on top.
+    assert lines[6].contains("opencode") && lines[6].contains("LOOP!")
+}
+
+test "plan mode shows equivalents and a quota gauge" {
+    let a = demo_app(5_000, true, .Max)
+    let g = terminal.new_grid(120, 36)
+    a.paint(mut g)
+    let s = screen(g)
+    assert s.contains(" eq") && s.contains("5h ") && s.contains("7d ") && s.contains("est.")
+}
+
+test "keys: select, sort, alerts, plan, quit" {
+    let a = demo_app(5_000, true, .Api)
+    a.ui.refresh(a.engine, 10)
+    a.on_key('j', 0, 10)
+    assert a.ui.cursor(a.engine) == 1
+    a.on_key('k', 0, 10)
+    a.on_key('k', 0, 10)
+    assert a.ui.cursor(a.engine) == 0
+    a.on_key('s', 0, 10)
+    assert a.ui.sort is .Total
+    a.on_key('a', 0, 10)
+    let g = terminal.new_grid(120, 36)
+    a.paint(mut g)
+    assert screen(g).contains("REPEAT_FAIL")
+    a.on_key('p', 0, 10)
+    assert a.ui.plan is .Pro
+    assert !a.on_key('q', 0, 10)
+    assert !a.on_key('c', terminal.MOD_CTRL, 10)
+}
+
+test "any window size paints, with sessions and without" {
+    let a = demo_app(9_000, true, .Ultra)
+    let empty = App { ui: Ui { plan: .Api }, engine: Engine.new(Pricing.new(), BASE), feed: Feed.demo(BASE) }
+    for cols in [1u64, 8, 49, 50, 63, 77, 78, 91, 100, 131, 600] {
+        for rows in [1u64, 2, 11, 12, 21, 22, 40, 90] {
+            if cols >= MIN_COLS && rows >= MIN_ROWS { bleed(mut a, cols, rows, 1) }
+            for alerts in [false, true] {
+                a.ui.alerts = alerts
+                let g = terminal.new_grid(cols, rows)
+                a.paint(mut g)
+                let h = terminal.new_grid(cols, rows)
+                empty.paint(mut h)
+                assert screen(g).len() > 0 && screen(h).len() > 0
+            }
+        }
+    }
+}
+
+test "amounts are short and exact enough" {
+    assert money(14.823) == "$$14.82" && money(0.0021) == "$$0.0021" && money(0.0) == "$$0.00"
+    assert spend_text(14.82, .Max) == "~$$14.82 eq"
+    assert compact(950) == "950" && compact(12_400) == "12.4k" && compact(999_600) == "1.0M" && compact(4_200_000) == "4.2M"
+    assert clock_text(BASE, 3_600_000) == "16:00:00"
+    assert braille(0b11) == 0x2809 && braille(0xFF) == 0x28FF
+}

@@ -1,0 +1,155 @@
+/// Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, lines of `{timestamp, type, payload}`.
+/// Within a turn the calls and their answers come first and the token count last.
+namespace bloodlet
+
+pub fn codex_line(mut st: Stream, line: [u8], mut sink: Sink) {
+    if !codex_matters(line) { return }
+    try { codex_record(mut st, std.json.Cursor.new(line), mut sink)? } catch { std.json.Bad { .. } => () }
+}
+
+/// Every record names its type early on; the long ones are prompts and reasoning, of no use here.
+priv fn codex_matters(line: [u8]) -> bool {
+    let head = line[0..std.num.min(line.len(), 260)]
+    has(head, "\"session_meta\"") || has(head, "\"turn_context\"") || has(head, "\"token_count\"") || has(head, "tool_call") || has(head, "\"function_call")
+}
+
+priv fn codex_record(mut st: Stream, root: std.json.Cursor, mut sink: Sink) fails { std.json.Bad } {
+    let .Some(p) = root.opt_field("payload")? else { return }
+    if !(p.kind()? is .Object) { return }
+    let at_ms = parse_ms(root.str_or("timestamp", "")?)
+    match root.str_or("type", "")? {
+        "session_meta" => { codex_header(mut st, p)? }
+        "turn_context" => {
+            if p.opt_str("model")? is .Some(m) { st.model = m.clone() }
+            if st.project.len() == 0 { st.project = basename(p.str_or("cwd", "")?) }
+        }
+        "event_msg" => { if p.str_or("type", "")? == "token_count" { codex_tokens(mut st, p, at_ms, mut sink)? } }
+        "response_item" => { codex_item(st, p, at_ms, mut sink)? }
+        _ => ()
+    }
+}
+
+priv fn codex_header(mut st: Stream, p: std.json.Cursor) fails { std.json.Bad } {
+    if st.header { return }
+    st.header = true
+    let id = p.opt_str("id")? ?? st.session.clone()
+    let parent = p.opt_str("parent_thread_id")? ?? ""
+    st.project = basename(p.str_or("cwd", "")?)
+    // A subagent's thread runs beside its parent's, in the same session.
+    if parent.len() > 0 && parent != id { st.lane = hash_bytes(id); st.session = parent.clone() }
+    else { st.session = id.clone() }
+}
+
+priv fn codex_tokens(mut st: Stream, p: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    if p.opt_field("rate_limits")? is .Some(r) { if r.kind()? is .Object { codex_quota(r, at_ms, mut sink)? } }
+    let .Some(info) = p.opt_field("info")? else { return }
+    if !(info.kind()? is .Object) { return }
+    let .Some(last) = info.opt_field("last_token_usage")? else { return }
+    if info.opt_field("total_token_usage")? is .Some(all) {
+        let total = all.u64_or("input_tokens", 0)? + all.u64_or("output_tokens", 0)?
+        if total == st.last_total { return }
+        st.last_total = total
+    }
+    let input = last.u64_or("input_tokens", 0)?
+    let cached = std.num.min(last.u64_or("cached_input_tokens", 0)?, input)
+    let wrote = std.num.min(last.u64_or("cache_write_input_tokens", 0)?, input - cached)
+    sink.events.push(AgentEvent {
+        kind: .Turn, session_id: st.session.clone(), lane: st.lane, agent: .Codex, project: st.project.clone(), model: st.model.clone(), timestamp_ms: at_ms
+        tokens_in: input - cached - wrote, cache_read: cached, cache_write: wrote, tokens_out: last.u64_or("output_tokens", 0)?, prompt_tokens: input
+    })
+}
+
+priv fn codex_quota(r: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    let q = QuotaReport { agent: .Codex, five_hour_pct: -1.0, five_hour_resets_ms: 0, week_pct: -1.0, week_resets_ms: 0, at_ms }
+    for name in ["primary", "secondary"] {
+        let .Some(w) = r.opt_field(name)? else { continue }
+        if !(w.kind()? is .Object) { continue }
+        let pct = w.f64_or("used_percent", 0.0)?
+        let resets = w.i64_or("resets_at", 0)? * 1000
+        // Which of the two is the short window differs from plan to plan: its length tells.
+        if w.u64_or("window_minutes", 0)? <= 1440 { q.five_hour_pct = pct; q.five_hour_resets_ms = resets }
+        else { q.week_pct = pct; q.week_resets_ms = resets }
+    }
+    if q.five_hour_pct >= 0.0 || q.week_pct >= 0.0 { sink.quotas.push(q) }
+}
+
+priv fn codex_item(st: Stream, p: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    let kind = p.str_or("type", "")?
+    let call_id = hash_bytes(p.opt_str_raw("call_id")? ?? [])
+    let e = AgentEvent { kind: .Call, session_id: st.session.clone(), lane: st.lane, agent: .Codex, timestamp_ms: at_ms, call_id, ahead: true }
+    match kind {
+        "function_call" => {
+            e.tool_name = p.str_or("name", "tool")?
+            let args = p.str_or("arguments", "")?
+            let c = std.json.Cursor.new(args)
+            e.tool_input_hash = call_hash(e.tool_name, c)
+            e.tool_target = call_target(c)
+        }
+        "custom_tool_call" => { codex_script(mut e, p.str_or("name", "tool")?, p.str_or("input", "")?) }
+        "function_call_output" | "custom_tool_call_output" => {
+            e.kind = .Result
+            if p.opt_field("output")? is .Some(out) {
+                let a = read_answer(out)?
+                e.result_tokens = estimate_tokens(a.bytes)
+                if codex_failed(a.text) { e.is_error = true; e.error_sig = error_signature(codex_complaint(a.text)) }
+            }
+        }
+        _ => return
+    }
+    sink.events.push(move e)
+}
+
+/// A free-form call. `exec` runs a small script around the real tool, so look inside for the
+/// patch or the command it carries.
+priv fn codex_script(mut e: AgentEvent, name: str, input: str) {
+    e.tool_name = name.clone()
+    e.tool_input_hash = hash_two(hash_bytes(name), hash_bytes(squash(input, input.len())))
+    let b: [u8] = input
+    for mark in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+        let at = std.bytes.find(b, 0, b.len(), mark)
+        if at >= b.len() { continue }
+        let from = at + mark.len()
+        let to = from
+        // The patch may sit in a quoted string, where a line ends in a written-out `\n`.
+        while to < b.len() && b[to] != '\n' && b[to] != '\\' { to += 1 }
+        e.tool_name = "apply_patch"
+        e.tool_target = squash(std.text.from_utf8_lossy(b[from..to]), 60)
+        return
+    }
+    let at = std.bytes.find(b, 0, b.len(), "cmd:")
+    if at + 5 < b.len() {
+        let from = at + 4
+        while from < b.len() && b[from] == ' ' { from += 1 }
+        if from < b.len() && (b[from] == '"' || b[from] == '\'' || b[from] == '`') {
+            let quote = b[from]
+            let to = from + 1
+            while to < b.len() && b[to] != quote { to += if b[to] == '\\' { 2 } else { 1 } }
+            e.tool_target = squash(head_text(b[from + 1..std.num.min(to, b.len())]), 60)
+            return
+        }
+    }
+    e.tool_target = squash(input, 60)
+}
+
+/// Codex marks no answer as failed; the text says so.
+pub fn codex_failed(text: str) -> bool {
+    if text.starts_with("Script failed") { return true }
+    for mark in ["\"exit_code\":", "Process exited with code", "Exit code:"] {
+        if number_after(text, mark) is .Some(n) { return n != 0 }
+    }
+    false
+}
+
+/// The part of a failed answer that says what broke, past the lines about timing.
+priv fn codex_complaint(text: str) -> str {
+    for mark in ["\"output\":\"", "Output:\n", "Output:"] {
+        let b: [u8] = text
+        let at = std.bytes.find(b, 0, b.len(), mark)
+        if at < b.len() {
+            let rest = squash(text[at + mark.len()..text.len()], ERROR_SIG_LEN * 2)
+            if rest.starts_with("{") { return codex_complaint(rest) }
+            if rest.len() > 0 { return rest }
+        }
+    }
+    text.clone()
+}

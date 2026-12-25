@@ -1,0 +1,106 @@
+namespace bloodlet
+
+/// Reads JSON through to the end, so anything malformed fails the test.
+priv fn whole_json(s: str) -> bool { (try std.json.Doc.parse(s)) is .Ok(_) }
+
+test "a TSP reply is found among keys, whole or in pieces, in either wrapping" {
+    let w = Wire {}
+    w.push("q\x1b_tsp;e;{\"a\":1}\x1b\\\x1b[A")
+    assert w.messages.len() == 1
+    assert w.messages[0] == "e;{\"a\":1}"
+    assert std.text.from_utf8_lossy(w.keys.view_of()) == "q\x1b[A"
+    // One byte at a time gives the same.
+    let slow = Wire {}
+    let all: [u8] = "s\x1b]877;tsp;e;{\"b\":2}\x1b\\p"
+    for i in 0..all.len() { slow.push(all[i..i + 1]) }
+    assert slow.messages.len() == 1
+    assert slow.messages[0] == "e;{\"b\":2}"
+    assert std.text.from_utf8_lossy(slow.keys.view_of()) == "sp"
+    // Esc on its own is a key, once nothing follows.
+    let esc = Wire {}
+    esc.push("\x1b")
+    assert esc.keys.len() == 0
+    esc.settle()
+    assert esc.keys.len() == 1
+}
+
+test "the first native frame describes everything, and later ones only what changed" {
+    let a = demo_app(9_000, true, .Api)
+    a.ui.refresh(a.engine, 100)
+    let n = Native {}
+    let first = n.frame_body(a.ui, a.engine)
+    assert whole_json(first)
+    assert first.contains("[\"add\",\"main\",\"app\",null,")
+    assert first.contains("REPEAT_FAIL in opencode")
+    assert first.contains("LOOP!")
+    // Nothing moved: nothing to send.
+    assert n.frame_body(a.ui, a.engine) == ""
+    assert n.frame == 1
+    a.on_key('p', 0, 10)
+    a.ui.refresh(a.engine, 100)
+    let second = n.frame_body(a.ui, a.engine)
+    assert whole_json(second)
+    assert !second.contains("\"add\"")
+    assert second.contains("[\"set\",\"plan\",")
+    assert !second.contains("[\"set\",\"feed\",")
+}
+
+test "every native view is valid JSON on every plan, and with no sessions at all" {
+    for plan in [Plan.Api, Plan.Pro, Plan.Max, Plan.Ultra] {
+        let a = demo_app(12_000, true, plan)
+        a.ui.refresh(a.engine, 100)
+        let n = Native {}
+        assert whole_json(n.frame_body(a.ui, a.engine))
+        let none = Engine.new(Pricing.new(), BASE)
+        let u = Ui { plan }
+        u.refresh(none, 100)
+        let empty = Native {}
+        assert whole_json(empty.frame_body(u, none))
+    }
+}
+
+test "at most two frames wait for Tern to draw them" {
+    let n = Native {}
+    let a = demo_app(1_000, true, .Api)
+    assert n.has_credit()
+    n.frame = 1
+    assert n.has_credit()
+    n.frame = 2
+    assert !n.has_credit()
+    assert a.on_tern(mut n, "e;{\"ev\":\"ack\",\"sf\":\"app\",\"s\":1}")
+    assert n.has_credit()
+}
+
+test "clicks in Tern pick, sort and quit; junk is ignored" {
+    let a = demo_app(9_000, true, .Api)
+    let n = Native {}
+    a.ui.refresh(a.engine, 100)
+    let key = "${a.engine.sessions[a.ui.rows[2]].key}"
+    assert a.on_tern(mut n, "e;{\"ev\":\"select\",\"sf\":\"app\",\"id\":\"sessions\",\"item\":\"$key\"}")
+    a.ui.refresh(a.engine, 100)
+    assert "${a.engine.sessions[a.ui.rows[a.ui.cursor(a.engine)]].key}" == key
+    assert a.on_tern(mut n, "e;{\"ev\":\"action\",\"sf\":\"app\",\"id\":\"sessions\",\"act\":\"sort\",\"value\":{\"col\":\"cache\",\"dir\":\"asc\"}}")
+    assert a.ui.sort.label() == "cache"
+    assert a.on_tern(mut n, "e;{\"ev\":\"action\"")
+    assert a.on_tern(mut n, "z;?")
+    assert !a.on_tern(mut n, "e;{\"ev\":\"action\",\"sf\":\"app\",\"id\":\"quit\",\"act\":\"press\"}")
+}
+
+test "a long frame goes out in pieces that join back into it" {
+    let body = "{\"x\":\""
+    while body.len() < 200_000 { body.push("caf\u{e9}, m=1; \u{65e5}\u{672c} ") }
+    body.push("\"}")
+    let w = Wire {}
+    w.push(frame_bytes(body, 7).view_of())
+    assert w.messages.len() == 4
+    let joined = ""
+    for i in 0..w.messages.len() {
+        let m = w.messages[i]
+        let head = if i + 1 < w.messages.len() { "f;c=7;m=1;" } else { "f;c=7;" }
+        assert m.len() < 65_536
+        assert m.starts_with(head)
+        joined.push(m[head.len()..m.len()])
+    }
+    assert joined == body
+    assert std.text.from_utf8_lossy(frame_bytes("{}", 1).view_of()) == "\x1b_tsp;f;{}\x1b\\"
+}

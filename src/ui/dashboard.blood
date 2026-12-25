@@ -1,0 +1,367 @@
+/// The dashboard: what is on screen, drawn into a grid from the engine's figures. Drawing is
+/// pure, so tests paint it without a terminal.
+namespace bloodlet
+
+pub struct Ui {
+    plan: Plan
+    sort: SortKey = .Burn
+    gore: bool = true
+    /// The alert log is open in place of the inspector.
+    alerts: bool = false
+    /// The session the user moved to; `None` follows the top row.
+    picked: Option<u64> = .None
+    scroll: u64 = 0
+    /// Rows of the table, top first, as indexes into `Engine.sessions`.
+    rows: Vec<u64> = []
+    midnight_ms: i64 = 0
+    zone_ms: i64 = 0
+    /// Bytes of history still unread, or 0.
+    behind: u64 = 0
+    trouble: str = ""
+    demo: bool = false
+}
+
+/// Where the zones sit on a screen of this size.
+@derive(Copy)
+pub struct Layout {
+    /// The pixel title is shown; otherwise the name is one word.
+    tall: bool
+    head: u64
+    /// The table's column names, its first row and how many rows it has.
+    names: u64
+    rows: u64
+    count: u64
+    /// The rule above the inspector, and the first row past it.
+    rule: u64
+    end: u64
+    /// The empty strip the pool gathers on, just above the footer.
+    floor: u64
+    footer: u64
+}
+
+pub const MIN_COLS: u64 = 50
+pub const MIN_ROWS: u64 = 12
+
+pub fn layout(cols: u64, rows: u64) -> Layout {
+    let tall = cols >= 78 && rows >= 22
+    let head: u64 = if tall { 5 } else { 3 }
+    let footer = rows - 1
+    let floor = footer - 1
+    // Of what lies between: about 60% table, 40% inspector.
+    let body = floor - head
+    let table = std.num.max(body * 6 / 10, 4)
+    Layout { tall, head, names: head, rows: head + 1, count: table - 2, rule: head + table, end: floor, floor, footer }
+}
+
+/// Lists the sessions again and keeps the picked one in view.
+pub fn Ui.refresh(mut u: Ui, e: Engine, count: u64) {
+    u.rows = e.visible(u.sort)
+    let at = u.cursor(e)
+    if at < u.scroll { u.scroll = at }
+    if at >= u.scroll + count { u.scroll = at + 1 - count }
+    if u.rows.len() <= count { u.scroll = 0 } else if u.scroll > u.rows.len() - count { u.scroll = u.rows.len() - count }
+}
+
+/// The picked row, or the top one.
+pub fn Ui.cursor(u: Ui, e: Engine) -> u64 {
+    if u.picked is .Some(key) { for i in 0..u.rows.len() { if e.sessions[u.rows[i]].key == key { return i } } }
+    0
+}
+
+pub fn Ui.move_by(mut u: Ui, e: Engine, by: i64) {
+    if u.rows.len() == 0 { return }
+    let at = std.num.clamp(u.cursor(e).to_i64() + by, 0, u.rows.len().to_i64() - 1).to_u64()
+    u.picked = .Some(e.sessions[u.rows[at]].key)
+}
+
+/// Text in a column: cut with an ellipsis when it doesn't fit.
+priv fn left(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    if x >= g.cols || w == 0 { return }
+    let _ = terminal.put_str_fit(mut g, x, y, std.num.min(w, g.cols - x), s, st, .Right)
+}
+
+priv fn right(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    let n = std.text.str_width(s)
+    if n >= w { left(mut g, x, y, w, s, st) } else { left(mut g, x + w - n, y, n, s, st) }
+}
+
+priv fn fill(mut g: terminal.Grid, x: u64, y: u64, w: u64, ch: u32, st: terminal.Style) {
+    for i in x..std.num.min(x + w, g.cols) { terminal.put_char(mut g, i, y, std.text.Char(ch), st) }
+}
+
+/// Where each table column goes. A width of 0 leaves it out.
+priv struct Columns { agent: u64, project: u64, project_w: u64, model: u64, model_w: u64, status: u64, turns: u64, turns_w: u64, cache: u64, burn: u64, burn_w: u64, total: u64, total_w: u64 }
+
+priv const AGENT_W: u64 = 11
+priv const STATUS_W: u64 = 12
+priv const CACHE_W: u64 = 7
+priv const BURN_W: u64 = 11
+/// From this width on there is room to spell things out.
+priv const ROOMY: u64 = 100
+
+priv fn columns(cols: u64, plan: Plan) -> Columns {
+    let total_w: u64 = if plan is .Api || cols < ROOMY { 9 } else { 13 }
+    let turns_w: u64 = if cols >= 76 { 5 } else { 0 }
+    let burn_w: u64 = if cols < ROOMY { 8 } else { BURN_W }
+    let fixed = 2 + AGENT_W + 2 + 2 + STATUS_W + 2 + (if turns_w > 0 { turns_w + 2 } else { 0 }) + CACHE_W + 2 + burn_w + 2 + total_w + 2
+    let rest = if cols > fixed + 6 { cols - fixed } else { 6 }
+    let model_w = if rest >= 32 { std.num.min(rest * 45 / 100, 26) } else { 0 }
+    let project_w = std.num.min(rest - (if model_w > 0 { model_w + 2 } else { 0 }), 44)
+    let project = 2 + AGENT_W + 2
+    let model = project + project_w + 2
+    let total = cols - total_w - 2
+    let burn = total - burn_w - 2
+    let cache = burn - CACHE_W - 2
+    let turns = cache - (if turns_w > 0 { turns_w + 2 } else { 0 })
+    let status = turns - STATUS_W - 2
+    Columns { agent: 2, project, project_w, model, model_w, status, turns, turns_w, cache, burn, burn_w, total, total_w }
+}
+
+/// The row on screen of the worst alarm, for the blood to flow from.
+pub fn Ui.wound(u: Ui, e: Engine, l: Layout) -> Option<u64> {
+    for i in u.scroll..std.num.min(u.rows.len(), u.scroll + l.count) {
+        if e.sessions[u.rows[i]].alert(e.now_ms) is .Some(_) { return .Some(l.rows + i - u.scroll) }
+    }
+    .None
+}
+
+/// Draws everything but the blood. `glow` is how bright an alarm shines, 0 to 1.
+pub fn paint_dashboard(mut g: terminal.Grid, u: Ui, e: Engine, glow: f64) {
+    let p = palette(u.gore)
+    terminal.fill_rect(mut g, ui.tokens.Area { x: 0, y: 0, w: g.cols.to_u16(), h: g.rows.to_u16() }, std.text.Char(0x20), ink(p.text))
+    if g.cols < MIN_COLS || g.rows < MIN_ROWS {
+        left(mut g, 1, 0, g.cols, "bloodlet needs ${MIN_COLS}x${MIN_ROWS}", ink(p.dim))
+        return
+    }
+    let l = layout(g.cols, g.rows)
+    paint_head(mut g, u, e, p, l, glow)
+    paint_table(mut g, u, e, p, l, glow)
+    if u.alerts { paint_log(mut g, u, e, p, l) } else { paint_inspector(mut g, u, e, p, l) }
+    paint_footer(mut g, u, p, l)
+}
+
+priv fn stat(mut g: terminal.Grid, x: u64, y: u64, name: str, value: str, name_ink: terminal.Style, value_ink: terminal.Style) -> u64 {
+    left(mut g, x, y, name.len(), name, name_ink)
+    left(mut g, x, y + 1, g.cols, value, bold(value_ink))
+    x + std.num.max(name.len(), std.text.str_width(value)) + 4
+}
+
+priv fn paint_head(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layout, glow: f64) {
+    let t = e.totals(u.midnight_ms)
+    let dim = ink(p.dim)
+    let hot = if t.burn >= 0.5 { p.alarm } else if t.burn >= 0.1 { p.warn } else { p.bright }
+    let badge = if t.alerts == 0 { "" } else if t.alerts == 1 { "1 HEMORRHAGE ALERT" } else { "${t.alerts} HEMORRHAGE ALERTS" }
+    let badge_ink = if u.gore { bold(ink_on(0xFFFFFF, blend(0x99000A, 0xFF1E27, glow))) } else { terminal.style_full(terminal.hex_color(p.bright), terminal.hex_color(GROUND), terminal.attr_with(terminal.ATTR_BOLD, terminal.ATTR_REVERSE)) }
+    if !l.tall {
+        left(mut g, 1, 0, 8, "BLOODLET", bold(ink(p.alarm)))
+        if badge.len() > 0 { right(mut g, g.cols - badge.len() - 3, 0, badge.len() + 2, " $badge ", badge_ink) }
+        let x: u64 = 1
+        let line = "${spend_text(t.today, u.plan)} today   ${spend_text(t.burn, .Api)}/min   ${percent(t.cache * 100.0, 0)} cached   ${t.active} active"
+        left(mut g, x, 1, g.cols - 2, line, ink(p.bright))
+        if !(u.plan is .Api) { paint_quota(mut g, 11, 0, u, e, p) }
+        return
+    }
+    paint_title(mut g, 2, 0, p)
+    let x = TITLE_COLS + 6
+    x = stat(mut g, x, 0, "TODAY", spend_text(t.today, u.plan), dim, ink(p.bright))
+    x = stat(mut g, x, 0, "BURN", "${money(t.burn)}/min", dim, ink(hot))
+    let spelled = x + 16 < g.cols
+    if spelled {
+        x = stat(mut g, x, 0, "CACHE", percent(t.cache * 100.0, 1), dim, ink(p.bright))
+        x = stat(mut g, x, 0, "ACTIVE", "${t.active}", dim, ink(p.bright))
+    }
+    let bx = TITLE_COLS + 6
+    if badge.len() > 0 {
+        left(mut g, bx, 2, badge.len() + 2, " $badge ", badge_ink)
+        left(mut g, bx + badge.len() + 3, 2, 40, "${if spelled { spend_text(t.wasted, u.plan) } else { money(t.wasted) }}${if spelled { " wasted" } else { "" }}", ink(p.alarm))
+    } else if u.behind > 0 { left(mut g, bx, 2, 40, "reading history, ${compact(u.behind)}B to go", dim) }
+    else if spelled { left(mut g, bx, 2, 40, "no loops", ink(p.faint)) }
+    else { left(mut g, bx, 2, 40, "${percent(t.cache * 100.0, 0)} cached · ${t.active} active", dim) }
+    if !(u.plan is .Api) { paint_quota(mut g, bx, 3, u, e, p) }
+}
+
+/// `claude max  5h ██████░░░░ 58%  7d ███░░░░░░░ 31%`, with `est.` when no provider says.
+priv fn paint_quota(mut g: terminal.Grid, x0: u64, y: u64, u: Ui, e: Engine, p: Palette) {
+    let q = e.tightest(u.plan)
+    let x = x0
+    let name = "${q.agent.label()} ${u.plan.label()}"
+    let room = g.cols - x0
+    if room >= 58 { left(mut g, x, y, name.len(), name, ink(p.dim)); x += name.len() + 2 }
+    for w in [0u64, 1u64] {
+        let one = if w == 0 { q.five } else { q.week }
+        if x + 20 >= g.cols { return }
+        left(mut g, x, y, 2, if w == 0 { "5h" } else { "7d" }, ink(p.dim))
+        let tone = if one.pct >= 90.0 { p.alarm } else if one.pct >= 70.0 { p.warn } else { p.good }
+        let full = std.num.clamp(one.pct / 10.0 + 0.5, 0.0, 10.0).to_u64()
+        fill(mut g, x + 3, y, 10, LIGHT, ink(p.faint))
+        fill(mut g, x + 3, y, full, FULL, ink(tone))
+        let text = "${percent(one.pct, 0)}${if one.reported { "" } else { " est." }}"
+        left(mut g, x + 14, y, text.len(), text, ink(tone))
+        x += 14 + text.len() + 2
+    }
+}
+
+priv fn paint_table(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layout, glow: f64) {
+    let c = columns(g.cols, u.plan)
+    let y = l.names
+    let name = ink(p.faint)
+    let lit = bold(ink(p.text))
+    left(mut g, c.agent, y, AGENT_W, "AGENT", name)
+    left(mut g, c.project, y, c.project_w, "PROJECT", name)
+    if c.model_w > 0 { left(mut g, c.model, y, c.model_w, "MODEL", name) }
+    left(mut g, c.status, y, STATUS_W, "STATUS", if u.sort is .Recent { lit } else { name })
+    if c.turns_w > 0 { right(mut g, c.turns, y, c.turns_w, "TURNS", if u.sort is .Turns { lit } else { name }) }
+    right(mut g, c.cache, y, CACHE_W, "CACHE %", if u.sort is .Cache { lit } else { name })
+    right(mut g, c.burn, y, c.burn_w, "BURN/MIN", if u.sort is .Burn { lit } else { name })
+    right(mut g, c.total, y, c.total_w, "TOTAL", if u.sort is .Total { lit } else { name })
+    if u.rows.len() == 0 {
+        left(mut g, 2, l.rows + 1, g.cols - 4, if u.behind > 0 { "Reading the last day's sessions..." } else { "No agent has run in the last 24 hours. Start one, and it shows up here." }, ink(p.dim))
+        return
+    }
+    let cursor = u.cursor(e)
+    for i in u.scroll..std.num.min(u.rows.len(), u.scroll + l.count) {
+        paint_session(mut g, u, e, e.sessions[u.rows[i]], l.rows + i - u.scroll, i == cursor, c, p, glow)
+    }
+    let below = u.rows.len() - std.num.min(u.rows.len(), u.scroll + l.count)
+    if below > 0 { left(mut g, 2, l.rows + l.count, 30, "$below more", ink(p.faint)) }
+}
+
+priv fn paint_session(mut g: terminal.Grid, u: Ui, e: Engine, s: Session, y: u64, selected: bool, c: Columns, p: Palette, glow: f64) {
+    let bad = s.alert(e.now_ms) is .Some(_)
+    let active = s.is_active(e.now_ms)
+    let bg = if bad && u.gore { blend(STAIN, 0x5A0710, glow) } else if selected { p.select } else { GROUND }
+    if bg != GROUND { terminal.fill_rect(mut g, ui.tokens.Area { x: 0, y: y.to_u16(), w: g.cols.to_u16(), h: 1 }, std.text.Char(0x20), ink_on(p.text, bg)) }
+    let base = if bad { ink_on(if u.gore { blend(0xFF6A6F, 0xFFFFFF, glow) } else { p.bright }, bg) } else { ink_on(if active { p.text } else { p.dim }, bg) }
+    if bad { base = bold(base) }
+    if selected { terminal.put_char(mut g, 0, y, std.text.Char(0x258C), ink_on(p.alarm, bg)) }
+    left(mut g, c.agent, y, AGENT_W, s.agent.label(), base)
+    left(mut g, c.project, y, c.project_w, if s.project.len() > 0 { s.project } else { s.id }, base)
+    if c.model_w > 0 { left(mut g, c.model, y, c.model_w, short_model(s.model), if bad { base } else { ink_on(p.dim, bg) }) }
+    left(mut g, c.status, y, STATUS_W, s.status_label(e.now_ms), if bad { base } else if active { ink_on(p.good, bg) } else { ink_on(p.faint, bg) })
+    if c.turns_w > 0 { right(mut g, c.turns, y, c.turns_w, "${s.turns}", base) }
+    right(mut g, c.cache, y, CACHE_W, if s.input_tokens() == 0 { "-" } else { percent(s.cache_ratio() * 100.0, 1) }, base)
+    let burn = s.burn(e.now_ms)
+    right(mut g, c.burn, y, c.burn_w, if burn > 0.0 { money(burn) } else { "-" }, if bad { base } else { ink_on(if burn >= 0.5 { p.alarm } else if burn >= 0.1 { p.warn } else if burn > 0.0 { p.bright } else { p.faint }, bg) })
+    // A star: no price is known, so the figure is too low. A tilde: the price is a guess.
+    let mark = if s.unpriced { "*" } else if s.guessed && u.plan is .Api { "~" } else { "" }
+    right(mut g, c.total, y, c.total_w, "$mark${if g.cols < ROOMY && !(u.plan is .Api) { "~${money(s.cost)}" } else { spend_text(s.cost, u.plan) }}", base)
+}
+
+priv fn rule(mut g: terminal.Grid, y: u64, title: str, p: Palette) {
+    fill(mut g, 0, y, g.cols, 0x2500, ink(p.line))
+    left(mut g, 2, y, g.cols - 4, " $title ", ink(p.text))
+}
+
+priv fn paint_inspector(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layout) {
+    if l.rule + 2 >= l.end { return }
+    if u.rows.len() == 0 { rule(mut g, l.rule, "inspector", p); return }
+    let s = e.sessions[u.rows[u.cursor(e)]]
+    rule(mut g, l.rule, "${s.agent.label()} · ${if s.project.len() > 0 { s.project } else { s.id }} · ${short_model(s.model)}", p)
+    let y = l.rule + 1
+    let kind = s.alert(e.now_ms)
+    if kind is .Some(k) {
+        let lost = if u.plan is .Api { money(s.wasted()) } else {
+            let q = e.quota(u.plan, s.agent)
+            "${spend_text(s.wasted(), u.plan)}, ${percent(s.wasted() / q.five.usd_per_pct, 1)} of 5h"
+        }
+        let line = "${k.code()}  $lost wasted  "
+        left(mut g, 2, y, g.cols - 4, line, bold(ink(p.alarm)))
+        left(mut g, 2 + line.len(), y, g.cols - 4 - line.len(), s.alert_detail(e.now_ms), ink(p.text))
+        y += 1
+    }
+    if y >= l.end { return }
+    let wide = g.cols >= 84
+    let half = if wide { g.cols * 45 / 100 } else { g.cols }
+    paint_tokens(mut g, s, 2, y, half - 4, l.end, p)
+    if wide { paint_feed(mut g, u, s, half + 1, y, g.cols - half - 3, l.end, p) }
+}
+
+priv struct Slice { name: str, tokens: u64, color: u32 }
+
+priv fn paint_tokens(mut g: terminal.Grid, s: Session, x: u64, y: u64, w: u64, end: u64, p: Palette) {
+    left(mut g, x, y, w, "TOKEN BREAKDOWN", ink(p.faint))
+    // Tool output is part of what was sent as input, so take it out of the rest.
+    let sent = s.tokens_in + s.cache_write
+    let tool = std.num.min(s.tool_tokens, sent)
+    let parts: [Slice; 4] = [
+        Slice { name: "Input", tokens: sent - tool, color: p.input }
+        Slice { name: "Cache Read", tokens: s.cache_read, color: p.cached }
+        Slice { name: "Output", tokens: s.tokens_out, color: p.output }
+        Slice { name: "Tool Bloat", tokens: tool, color: p.tool }
+    ]
+    let all: u64 = 0
+    for q in parts { all += q.tokens }
+    if all == 0 || y + 1 >= end { return }
+    // Every part that isn't zero gets a cell; the largest takes what rounding leaves over.
+    let cells: [u64; 4] = [0; 4]
+    let used: u64 = 0
+    let big: u64 = 0
+    for i in 0..4u64 {
+        if parts[i].tokens == 0 { continue }
+        cells[i] = std.num.max((parts[i].tokens.to_f64() / all.to_f64() * w.to_f64()).to_u64(), 1)
+        used += cells[i]
+        if parts[i].tokens > parts[big].tokens { big = i }
+    }
+    if used < w { cells[big] += w - used } else { cells[big] = cells[big].saturating_sub(used - w) }
+    let at = x
+    for i in 0..4u64 { fill(mut g, at, y + 1, cells[i], FULL, ink(parts[i].color)); at += cells[i] }
+    for i in 0..4u64 {
+        let row = y + 3 + i
+        if row >= end { return }
+        fill(mut g, x, row, 1, FULL, ink(parts[i].color))
+        left(mut g, x + 2, row, 12, parts[i].name, ink(p.text))
+        right(mut g, x + 14, row, 8, compact(parts[i].tokens), ink(p.bright))
+        right(mut g, x + 23, row, 7, percent(parts[i].tokens.to_f64() * 100.0 / all.to_f64(), 1), ink(p.dim))
+    }
+}
+
+priv fn paint_feed(mut g: terminal.Grid, u: Ui, s: Session, x: u64, y: u64, w: u64, end: u64, p: Palette) {
+    left(mut g, x, y, w, "LIVE TOOL FEED", ink(p.faint))
+    let n = s.feed.len()
+    for k in 0..n {
+        let row = y + 1 + k
+        if row >= end { return }
+        // The newest on top.
+        let f = s.feed[n - 1 - k]
+        left(mut g, x, row, 8, clock_text(f.at_ms, u.zone_ms), ink(p.faint))
+        let mark = if !f.done { "…" } else if f.is_error { "✗" } else { "✓" }
+        left(mut g, x + 10, row, 1, mark, ink(if !f.done { p.dim } else if f.is_error { p.alarm } else { p.good }))
+        let name_w = std.num.min(std.num.max(f.name.len(), 6), 16)
+        left(mut g, x + 12, row, name_w, f.name, ink(if f.is_error { p.alarm } else { p.text }))
+        if w > 12 + name_w + 1 + 8 { left(mut g, x + 13 + name_w, row, w - 13 - name_w - 7, f.target, ink(p.dim)) }
+        if f.done { right(mut g, x + w - 6, row, 6, compact(f.tokens), ink(if f.tokens >= 5000 { p.warn } else { p.dim })) }
+    }
+    if n == 0 { left(mut g, x, y + 1, w, "no tool calls yet", ink(p.faint)) }
+}
+
+priv fn paint_log(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layout) {
+    rule(mut g, l.rule, "alerts", p)
+    let n = e.log.len()
+    if n == 0 { left(mut g, 2, l.rule + 2, g.cols - 4, "No loops, thrashing or cache bleeds seen.", ink(p.dim)); return }
+    for k in 0..n {
+        let y = l.rule + 1 + k
+        if y >= l.end { return }
+        let a = e.log[n - 1 - k]
+        let live = a.active && e.now_ms - a.at_ms < DAY_MS
+        left(mut g, 2, y, 8, clock_text(a.at_ms, u.zone_ms), ink(p.faint))
+        left(mut g, 12, y, 11, a.kind.code(), if live { bold(ink(p.alarm)) } else { ink(p.dim) })
+        right(mut g, 24, y, 13, spend_text(a.wasted, u.plan), ink(p.bright))
+        left(mut g, 39, y, g.cols - 41, "${a.agent.label()} · ${a.project} · ${a.detail}", ink(if live { p.text } else { p.dim }))
+    }
+}
+
+pub const FOOTER: [(str, str); 6] = [("j/k", "Select"), ("s", "Sort"), ("a", "Alerts"), ("b", "Toggle Blood"), ("p", "Plan Mode"), ("q", "Quit")]
+
+priv fn paint_footer(mut g: terminal.Grid, u: Ui, p: Palette, l: Layout) {
+    let x: u64 = 1
+    for i in 0..FOOTER.len {
+        let (key, does) = FOOTER[i]
+        if x + key.len() + does.len() + 6 >= g.cols { return }
+        if i > 0 { left(mut g, x, l.footer, 1, "·", ink(p.faint)); x += 2 }
+        left(mut g, x, l.footer, key.len() + 2, "[$key]", ink(p.text))
+        left(mut g, x + key.len() + 3, l.footer, does.len(), does, ink(p.dim))
+        x += key.len() + does.len() + 4
+    }
+    let note = if u.trouble.len() > 0 { u.trouble.clone() } else { "${if u.demo { "demo · " } else { "" }}sort: ${u.sort.label()} · ${u.plan.label()}" }
+    if x + note.len() + 3 < g.cols { right(mut g, x, l.footer, g.cols - x - 1, note, ink(p.faint)) }
+}

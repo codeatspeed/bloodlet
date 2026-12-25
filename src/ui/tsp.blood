@@ -1,0 +1,331 @@
+/// Tern draws native tables, stats, cards and buttons for programs that describe them over the
+/// Tern Surface Protocol: JSON in APC strings, on the terminal's own wire. One query tells whether
+/// anyone there speaks it; anywhere else the dashboard draws cells as usual.
+namespace bloodlet
+
+priv const TSP_HELLO: str = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"bloodlet\",\"ver\":\"0.1.0\"}\x1b\\\x1b[c"
+priv const TSP_OPEN: str = "\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\",\"title\":\"bloodlet\",\"font\":\"sans\",\"closable\":true}\x1b\\"
+priv const TSP_CLOSE: str = "\x1b_tsp;x;{\"id\":\"app\",\"keep\":false}\x1b\\"
+/// Every terminal answers the DA1 request within a round trip; one that doesn't isn't waited for.
+priv const PROBE_NS: u64 = 50_000_000
+/// A terminal that says it is Tern may take longer: it could still be starting.
+priv const PROBE_TERN_NS: u64 = 1_000_000_000
+
+/// What came back from the terminal: whole TSP messages, and the plain bytes between them.
+pub struct Wire { pending: std.bytes.Bytes = std.bytes.Bytes.new(), messages: Vec<str> = [], keys: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Takes in `bytes` and sorts out everything complete.
+pub fn Wire.push(mut w: Wire, bytes: [u8]) {
+    w.pending.push_bytes(bytes)
+    let b = std.mem.replace(mut w.pending, std.bytes.Bytes.new())
+    let v = b.view_of()
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] != 0x1b { w.keys.push_byte(v[i]); i += 1; continue }
+        let rest = v[i..v.len()]
+        // Tern frames its messages as APC, or as OSC 877 behind a Windows pty.
+        let skip: u64 = if rest.starts_with("\x1b_tsp;") { 6 } else if rest.starts_with("\x1b]877;tsp;") { 10 } else { 0 }
+        if skip == 0 {
+            // The start of either may be all that has arrived. A lone Esc waits
+            // here too, until `settle` finds nothing followed it.
+            if rest.len() < 10 && (std.bytes.starts_with("\x1b_tsp;", rest) || std.bytes.starts_with("\x1b]877;tsp;", rest)) { w.pending.push_bytes(rest); return }
+            w.keys.push_byte(v[i])
+            i += 1
+            continue
+        }
+        let end = std.bytes.find(rest, skip, rest.len(), "\x1b\\")
+        if end >= rest.len() { w.pending.push_bytes(rest); return }
+        w.messages.push(std.text.from_utf8_lossy(rest[skip..end]))
+        i += end + 2
+    }
+}
+
+/// Nothing more came: a lone Esc was the key.
+pub fn Wire.settle(mut w: Wire) { if w.pending.len() == 1 { w.pending.clear(); w.keys.push_byte(0x1b) } }
+
+/// Whether the terminal has answered the DA1 request, which it does after any hello.
+priv fn da1_seen(keys: [u8]) -> bool {
+    let at = std.bytes.find(keys, 0, keys.len(), "\x1b[?")
+    at < keys.len() && std.bytes.find_byte(keys, at, keys.len(), 'c') < keys.len()
+}
+
+/// Whether asking could do harm or no good: multiplexers swallow the query or show it as a title.
+priv fn may_probe() -> bool needs { std.sys.Env } {
+    for name in ["TMUX", "STY", "ZELLIJ"] { if std.sys.Env.var(name) is .Some(v) { if v.len() > 0 { return false } } }
+    (std.sys.Env.var("TERM") ?? "") != "dumb"
+}
+
+/// The terminal in raw mode, and nothing else changed about it.
+priv fn raw_config() -> tui.RunConfig { tui.RunConfig { alt_screen: false, mouse: false, kitty: false, probes: false } }
+
+/// Asks whether the terminal speaks TSP, and answers within the deadline either way.
+priv fn probe(mut host: terminal.Host) -> bool needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !may_probe() || !host.is_tty() { return false }
+    let tern = (std.sys.Env.var("TERM_PROGRAM") ?? "") == "tern"
+    let until = host.now() + (if tern { PROBE_TERN_NS } else { PROBE_NS })
+    if !host.write(TSP_HELLO) { return false }
+    let w = Wire {}
+    let buf: [u8; 1024] = [0; 1024]
+    while host.now() < until {
+        let got = host.read(until, mut buf)
+        if got < 0 { return false }
+        if got > 0 { w.push(buf[0..got.to_u64()]) }
+        for m in w.messages { if m.starts_with("r;") && m.contains("\"hello\"") { return true } }
+        if da1_seen(w.keys.view_of()) { return false }
+    }
+    false
+}
+
+// ── describing the view ─────────────────────────────────────────────────────────────────────
+
+priv fn js(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn stats_props(u: Ui, e: Engine) -> str {
+    let t = e.totals(u.midnight_ms)
+    let hot = if t.burn >= 0.5 { ",\"tone\":\"error\"" } else if t.burn >= 0.1 { ",\"tone\":\"warning\"" } else { "" }
+    let last = if u.plan is .Api { "{\"label\":\"Active\",\"value\":\"${t.active}\",\"sub\":\"of ${u.rows.len()} today\"}" } else {
+        let q = e.tightest(u.plan)
+        let tone = if q.five.pct >= 90.0 { ",\"tone\":\"error\"" } else if q.five.pct >= 70.0 { ",\"tone\":\"warning\"" } else { "" }
+        "{\"label\":\"${q.agent.label()} ${u.plan.label()}, 5 hours\",\"value\":\"${percent(q.five.pct, 0)}\",\"sub\":\"${percent(q.week.pct, 0)} of 7 days${if q.five.reported { "" } else { ", estimated" }}\"$tone}"
+    }
+    "{\"items\":[{\"label\":\"Today\",\"value\":${js(spend_text(t.today, u.plan))}},{\"label\":\"Burn\",\"value\":${js("${money(t.burn)}/min")}$hot},{\"label\":\"Cache hits\",\"value\":\"${percent(t.cache * 100.0, 1)}\"},$last]}"
+}
+
+priv fn alert_props(u: Ui, e: Engine) -> str {
+    let t = e.totals(u.midnight_ms)
+    if t.alerts == 0 { return "{\"hidden\":true}" }
+    let head = if t.alerts == 1 { "1 HEMORRHAGE ALERT" } else { "${t.alerts} HEMORRHAGE ALERTS" }
+    "{\"hidden\":false,\"tone\":\"error\",\"head\":\"$head\",\"meta\":${js("${spend_text(t.wasted, u.plan)} wasted")}}"
+}
+
+priv fn alert_text(u: Ui, e: Engine) -> str {
+    for i in u.rows {
+        let s = e.sessions[i]
+        if s.alert(e.now_ms) is .Some(k) { return "{\"text\":${js("${k.code()} in ${s.agent.label()} · ${s.project}: ${s.alert_detail(e.now_ms)}")}}" }
+    }
+    "{\"text\":\"\"}"
+}
+
+/// More rows than anyone scrolls; the rest are older than all of these.
+priv const TSP_ROWS: u64 = 100
+
+priv fn sessions_props(u: Ui, e: Engine) -> str {
+    let o = "{\"cols\":[{\"id\":\"agent\",\"head\":\"Agent\",\"priority\":8},{\"id\":\"project\",\"head\":\"Project\",\"grow\":1,\"truncate\":\"middle\",\"priority\":9},{\"id\":\"model\",\"head\":\"Model\",\"priority\":1},{\"id\":\"recent\",\"head\":\"Status\",\"sortable\":true,\"priority\":7},{\"id\":\"turns\",\"head\":\"Turns\",\"align\":\"end\",\"sortable\":true,\"priority\":2},{\"id\":\"cache\",\"head\":\"Cache\",\"align\":\"end\",\"sortable\":true,\"priority\":3},{\"id\":\"burn\",\"head\":\"Burn/min\",\"align\":\"end\",\"sortable\":true,\"priority\":6},{\"id\":\"total\",\"head\":\"Total\",\"align\":\"end\",\"sortable\":true,\"priority\":5}],\"selectable\":true,\"empty\":\"No agent has run in the last 24 hours\",\"rows\":["
+    for i in 0..std.num.min(u.rows.len(), TSP_ROWS) {
+        let s = e.sessions[u.rows[i]]
+        let bad = s.alert(e.now_ms) is .Some(_)
+        let tone = if bad { "error" } else if s.is_active(e.now_ms) { "success" } else { "neutral" }
+        let burn = s.burn(e.now_ms)
+        if i > 0 { o.push(",") }
+        o.push("{\"id\":\"${s.key}\",\"cells\":{\"agent\":\"${s.agent.label()}\",\"project\":${js(s.project)},\"model\":${js(short_model(s.model))},\"recent\":{\"badge\":{\"text\":\"${s.status_label(e.now_ms)}\",\"tone\":\"$tone\"}},\"turns\":\"${s.turns}\",\"cache\":\"${percent(s.cache_ratio() * 100.0, 1)}\",\"burn\":\"${if burn > 0.0 { money(burn) } else { "-" }}\",\"total\":${js(spend_text(s.cost, u.plan))}}}")
+    }
+    let picked = if u.rows.len() > 0 { "\"${e.sessions[u.rows[u.cursor(e)]].key}\"" } else { "null" }
+    o.push("],\"selected\":$picked,\"sort\":{\"col\":\"${u.sort.label()}\",\"dir\":\"desc\"}}")
+    o
+}
+
+priv fn inspect_props(u: Ui, e: Engine) -> str {
+    if u.rows.len() == 0 { return "{\"hidden\":true}" }
+    let s = e.sessions[u.rows[u.cursor(e)]]
+    "{\"hidden\":false,\"head\":${js("${s.agent.label()} · ${s.project}")},\"meta\":${js(short_model(s.model))}}"
+}
+
+priv fn tokens_props(u: Ui, e: Engine, legend: bool) -> str {
+    if u.rows.len() == 0 { return "{}" }
+    let s = e.sessions[u.rows[u.cursor(e)]]
+    let sent = s.tokens_in + s.cache_write
+    let tool = std.num.min(s.tool_tokens, sent)
+    let all = std.num.max(sent + s.cache_read + s.tokens_out, 1).to_f64()
+    if legend { return "{\"items\":[{\"k\":\"Input\",\"v\":\"${compact(sent - tool)}\"},{\"k\":\"Cache Read\",\"v\":\"${compact(s.cache_read)}\"},{\"k\":\"Output\",\"v\":\"${compact(s.tokens_out)}\"},{\"k\":\"Tool Bloat\",\"v\":\"${compact(tool)}\"}],\"layout\":\"inline\"}" }
+    let part = "{\"size\":\"lg\",\"parts\":["
+    for i in 0..4u64 {
+        let n = if i == 0 { sent - tool } else if i == 1 { s.cache_read } else if i == 2 { s.tokens_out } else { tool }
+        let name = if i == 0 { "Input" } else if i == 1 { "Cache Read" } else if i == 2 { "Output" } else { "Tool Bloat" }
+        if i > 0 { part.push(",") }
+        part.push("{\"value\":${std.text.fmt_f64_fixed(n.to_f64() / all, 5)},\"label\":\"$name\"}")
+    }
+    part.push("]}")
+    part
+}
+
+priv fn feed_props(u: Ui, e: Engine) -> str {
+    let o = "{\"cols\":[{\"id\":\"at\",\"head\":\"Time\",\"mono\":true,\"priority\":2},{\"id\":\"tool\",\"head\":\"Tool\",\"priority\":4},{\"id\":\"what\",\"head\":\"Target\",\"grow\":1,\"truncate\":\"middle\",\"priority\":5},{\"id\":\"size\",\"head\":\"Tokens\",\"align\":\"end\",\"priority\":3}],\"empty\":\"No tool calls yet\",\"rows\":["
+    if u.rows.len() > 0 {
+        let s = e.sessions[u.rows[u.cursor(e)]]
+        let n = s.feed.len()
+        for k in 0..n {
+            let f = s.feed[n - 1 - k]
+            if k > 0 { o.push(",") }
+            let dot = if !f.done { "neutral" } else if f.is_error { "error" } else { "success" }
+            // Two calls in one message can share everything but their place.
+            o.push("{\"id\":\"${f.call_id}.$k\",\"cells\":{\"at\":\"${clock_text(f.at_ms, u.zone_ms)}\",\"tool\":{\"text\":${js(f.name)},\"dot\":\"$dot\"},\"what\":${js(f.target)},\"size\":\"${if f.done { compact(f.tokens) } else { "" }}\"}}")
+        }
+    }
+    o.push("]}")
+    o
+}
+
+/// The nodes whose content changes, in the order `props_of` numbers them.
+priv const LIVE: [str; 10] = ["stats", "alert", "alert.text", "sessions", "inspect", "tokens", "legend", "feed", "sort", "plan"]
+
+priv fn props_of(i: u64, u: Ui, e: Engine) -> str {
+    match i {
+        0 => stats_props(u, e)
+        1 => alert_props(u, e)
+        2 => alert_text(u, e)
+        3 => sessions_props(u, e)
+        4 => inspect_props(u, e)
+        5 => tokens_props(u, e, false)
+        6 => tokens_props(u, e, true)
+        7 => feed_props(u, e)
+        8 => "{\"text\":\"Sort: ${u.sort.label()}\",\"keys\":[\"s\"]}"
+        _ => "{\"text\":\"Plan: ${u.plan.label()}\",\"keys\":[\"p\"]}"
+    }
+}
+
+pub struct Native {
+    /// A hash of what each live node last showed.
+    shown: [u64; 10] = [0; 10]
+    frame: u64 = 0
+    acked: u64 = 0
+}
+
+/// Frames Tern lets a program have on the way.
+priv const CREDITS: u64 = 2
+
+/// The next frame's body, or "" when nothing changed.
+pub fn Native.frame_body(mut n: Native, u: Ui, e: Engine) -> str {
+    let props: Vec<str> = []
+    for i in 0..LIVE.len { props.push(props_of(i, u, e)) }
+    let ops = ""
+    if n.frame == 0 {
+        ops = "[\"add\",\"main\",\"app\",null,{\"id\":\"main\",\"k\":\"col\",\"p\":{\"gap\":\"lg\"},\"c\":[{\"id\":\"stats\",\"k\":\"stats\",\"p\":${props[0]}},{\"id\":\"alert\",\"k\":\"card\",\"p\":${props[1]},\"c\":[{\"id\":\"alert.text\",\"k\":\"text\",\"p\":${props[2]}}]},{\"id\":\"sessions\",\"k\":\"table\",\"p\":${props[3]}},{\"id\":\"inspect\",\"k\":\"card\",\"p\":${props[4]},\"c\":[{\"id\":\"tokens\",\"k\":\"meter\",\"p\":${props[5]}},{\"id\":\"legend\",\"k\":\"kv\",\"p\":${props[6]}},{\"id\":\"feed\",\"k\":\"table\",\"p\":${props[7]}}]},{\"id\":\"bar\",\"k\":\"row\",\"p\":{\"gap\":\"sm\"},\"c\":[{\"id\":\"sort\",\"k\":\"button\",\"p\":${props[8]}},{\"id\":\"plan\",\"k\":\"button\",\"p\":${props[9]}},{\"id\":\"quit\",\"k\":\"button\",\"p\":{\"text\":\"Quit\",\"keys\":[\"q\"],\"variant\":\"quiet\"}}]}]}]"
+        for i in 0..LIVE.len { n.shown[i] = hash_bytes(props[i]) }
+    } else {
+        for i in 0..LIVE.len {
+            let h = hash_bytes(props[i])
+            if h == n.shown[i] { continue }
+            n.shown[i] = h
+            if ops.len() > 0 { ops.push(",") }
+            ops.push("[\"set\",\"${LIVE[i]}\",${props[i]}]")
+        }
+    }
+    if ops.len() == 0 { return "" }
+    n.frame += 1
+    "{\"sf\":\"app\",\"s\":${n.frame},\"ops\":[$ops]}"
+}
+
+/// Whether another frame may go out before Tern has drawn the last ones.
+pub fn Native.has_credit(n: Native) -> bool { n.frame - std.num.min(n.acked, n.frame) < CREDITS }
+
+priv const CHUNK_BYTES: u64 = 60_000
+
+/// Wraps a frame, in several messages when it is long. A piece never starts with a character that
+/// could make its beginning read as a parameter.
+pub fn frame_bytes(body: str, id: u64) -> std.bytes.Bytes {
+    let b: [u8] = body
+    let out = std.bytes.Bytes.with_capacity(b.len() + 64)
+    if b.len() <= CHUNK_BYTES { out.push_str("\x1b_tsp;f;"); out.push_bytes(b); out.push_str("\x1b\\"); return out }
+    let at: u64 = 0
+    while at < b.len() {
+        let to = std.num.min(at + CHUNK_BYTES, b.len())
+        while to < b.len() && b[to] != '"' && b[to] != ',' && b[to] != '{' { to += 1 }
+        out.push_str("\x1b_tsp;f;c=$id;${if to < b.len() { "m=1;" } else { "" }}")
+        out.push_bytes(b[at..to])
+        out.push_str("\x1b\\")
+        at = to
+    }
+    out
+}
+
+/// Applies one message from Tern. Answers false to quit.
+pub fn App.on_tern(mut a: App, mut n: Native, message: str) -> bool {
+    if !message.starts_with("e;") { return true }
+    try {
+        let ev = std.json.Cursor.new(message[2..message.len()])
+        let id = ev.str_or("id", "")?
+        match ev.str_or("ev", "")? {
+            "ack" => { n.acked = std.num.max(n.acked, ev.u64_or("s", 0)?); true }
+            "select" | "activate" => {
+                if id == "sessions" { for i in a.ui.rows { if "${a.engine.sessions[i].key}" == ev.str_or("item", "")? { a.ui.picked = .Some(a.engine.sessions[i].key) } } }
+                true
+            }
+            "action" => {
+                let act = ev.str_or("act", "")?
+                if act == "sort" {
+                    if ev.opt_field("value")? is .Some(v) { for k in [SortKey.Burn, SortKey.Total, SortKey.Cache, SortKey.Turns, SortKey.Recent] { if v.str_or("col", "")? == k.label() { a.ui.sort = k } } }
+                    // Tern has already turned its arrow; make sure ours goes out.
+                    n.shown[3] = 0
+                    true
+                } else {
+                    match id { "sort" => a.on_key('s', 0, 10), "plan" => a.on_key('p', 0, 10), "quit" => false, _ => true }
+                }
+            }
+            _ => true
+        }
+    } catch { std.json.Bad { .. } => true }
+}
+
+/// Plain keys as they come from the terminal. Answers false to quit.
+priv fn on_bytes(mut a: App, keys: [u8]) -> bool {
+    let i: u64 = 0
+    while i < keys.len() {
+        let c = keys[i]
+        if c == 0x1b && i + 2 < keys.len() && (keys[i + 1] == '[' || keys[i + 1] == 'O') {
+            if keys[i + 2] == 'A' { a.on_key(terminal.KEY_UP, 0, 10) }
+            else if keys[i + 2] == 'B' { a.on_key(terminal.KEY_DOWN, 0, 10) }
+            // Skip the rest of a sequence we don't know.
+            i += 2
+            while i < keys.len() && (keys[i] < 0x40 || keys[i] > 0x7e) { i += 1 }
+            i += 1
+            continue
+        }
+        if c == 3 { return false }
+        if !a.on_key(c.to_u32(), 0, 10) { return false }
+        i += 1
+    }
+    true
+}
+
+priv const TSP_FRAME_NS: u64 = 250_000_000
+
+/// Runs the native view if the terminal speaks TSP. `None`: it doesn't, and is as it was.
+pub fn run_native(o: Options, mut a: App) -> Option<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = tui.open_host(raw_config())
+    if !probe(mut host) { let _ = terminal.Host.close(move host); return .None }
+    let open = host.write(TSP_OPEN)
+    let n = Native {}
+    let w = Wire {}
+    let buf: [u8; 4096] = [0; 4096]
+    let next = host.now()
+    let first = true
+    while open {
+        let now = host.now()
+        if now >= next {
+            if !first || a.feed.demo is .Some(_) { a.advance(wall_ms(), if a.more { 100_000_000 } else { 10_000_000 }) }
+            first = false
+            next = now + (if a.more { 50_000_000 } else { TSP_FRAME_NS })
+            a.ui.refresh(a.engine, TSP_ROWS)
+            if n.has_credit() {
+                let body = n.frame_body(a.ui, a.engine)
+                if body.len() > 0 { if !host.write(frame_bytes(body, n.frame).view_of()) { break } }
+            }
+            if a.take_bell() && !o.silent { if !host.write("\x07") { break } }
+        }
+        let got = host.read(next, mut buf)
+        if got < 0 { break }
+        if got == 0 { w.settle() } else { w.push(buf[0..got.to_u64()]) }
+        if w.messages.len() == 0 && w.keys.len() == 0 { continue }
+        for m in w.messages { if !a.on_tern(mut n, m) { open = false } }
+        if !on_bytes(mut a, w.keys.view_of()) { open = false }
+        w.messages.clear()
+        w.keys.clear()
+        next = 0
+    }
+    host.write(TSP_CLOSE)
+    .Some(terminal.Host.close(move host).to_u8())
+}

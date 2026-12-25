@@ -1,0 +1,436 @@
+/// The state behind every view: sessions, spend over time and live alerts. It takes events and a
+/// clock, and knows nothing of files or screens.
+namespace bloodlet
+
+pub struct Alarm {
+    kind: AlertKind
+    since_ms: i64
+    hits: u64
+    detail: str
+    /// Spent since the loop's first turn, at API prices.
+    wasted: f64
+    /// This alarm's place in `Engine.log`.
+    log_id: u64
+}
+
+/// One stream of turns inside a session: the main agent, or a subagent.
+pub struct Lane {
+    id: u64
+    turn_no: u64 = 0
+    tools: Vec<ToolRec> = []
+    turns: Vec<TurnRec> = []
+    alarm: Option<Alarm> = .None
+}
+
+/// A tool call as the live feed shows it.
+pub struct FeedRec {
+    at_ms: i64
+    call_id: u64
+    name: str
+    target: str
+    done: bool = false
+    is_error: bool = false
+    tokens: u64 = 0
+}
+
+pub struct Session {
+    key: u64
+    id: str
+    agent: Agent
+    project: str = ""
+    model: str = ""
+    turns: u64 = 0
+    tokens_in: u64 = 0
+    tokens_out: u64 = 0
+    cache_read: u64 = 0
+    cache_write: u64 = 0
+    /// Of the input, how much was tool output, by estimate.
+    tool_tokens: u64 = 0
+    cost: f64 = 0.0
+    first_ms: i64 = 0
+    last_ms: i64 = 0
+    pending: u64 = 0
+    lanes: Vec<Lane> = []
+    /// Turns of the last two minutes, all lanes together.
+    recent: Vec<TurnRec> = []
+    feed: Vec<FeedRec> = []
+    bleed: Option<Alarm> = .None
+    /// A model with no known price was used, so `cost` is too low.
+    unpriced: bool = false
+    /// A price was guessed from the model's family.
+    guessed: bool = false
+}
+
+/// An alert that has been raised, kept after it clears.
+pub struct AlertEntry {
+    id: u64
+    session: u64
+    agent: Agent
+    project: str
+    kind: AlertKind
+    at_ms: i64
+    wasted: f64
+    detail: str
+    active: bool
+}
+
+@derive(Copy, Eq)
+pub enum Status { Idle, Running, Alert }
+
+const MINUTES: u64 = 10_080
+priv const LANE_TOOLS: u64 = 64
+priv const LANE_TURNS: u64 = 64
+pub const FEED_LEN: u64 = 8
+priv const LOG_LEN: u64 = 64
+/// Quiet this long, a session counts as idle.
+pub const ACTIVE_MS: i64 = 120_000
+/// ... unless a tool it called is still running, for this long at most.
+priv const PENDING_MS: i64 = 900_000
+/// An alarm on a session quiet this long is history, not an emergency.
+pub const ALARM_LIVE_MS: i64 = 300_000
+pub const BURN_WINDOW_MS: i64 = 60_000
+
+/// Dollars per minute over the last week, one row per agent.
+pub struct Book { cells: Vec<f64>, head: i64 }
+
+pub fn Book.new() -> Book {
+    let cells: Vec<f64> = Vec.with_capacity(MINUTES * AGENTS)
+    for _ in 0..MINUTES * AGENTS { cells.push(0.0) }
+    Book { cells, head: 0 }
+}
+
+/// Moves the newest minute to the one holding `now_ms`, clearing the minutes it passes.
+pub fn Book.advance(mut b: Book, now_ms: i64) {
+    let to = now_ms / 60_000
+    if to <= b.head { return }
+    let span = MINUTES.to_i64()
+    let from = std.num.max(b.head + 1, to - span + 1)
+    if b.head > 0 {
+        for m in from..to + 1 { for a in 0..AGENTS { b.cells[a * MINUTES + (m % span).to_u64()] = 0.0 } }
+    }
+    b.head = to
+}
+
+pub fn Book.add(mut b: Book, agent: Agent, at_ms: i64, cost: f64) {
+    let m = at_ms / 60_000
+    if m > b.head { b.advance(at_ms) }
+    if m <= b.head - MINUTES.to_i64() || m < 0 { return }
+    b.cells[agent.index() * MINUTES + (m % MINUTES.to_i64()).to_u64()] += cost
+}
+
+/// What `agent` spent in the minutes from `from_ms` to `to_ms`, both included.
+pub fn Book.sum(b: Book, agent: Agent, from_ms: i64, to_ms: i64) -> f64 {
+    let span = MINUTES.to_i64()
+    let lo = std.num.max(std.num.max(from_ms / 60_000, b.head - span + 1), 0)
+    let hi = std.num.min(to_ms / 60_000, b.head)
+    let row = agent.index() * MINUTES
+    let total = 0.0
+    for m in lo..hi + 1 { total += b.cells[row + (m % span).to_u64()] }
+    total
+}
+
+pub struct Engine {
+    pricing: Pricing
+    now_ms: i64 = 0
+    sessions: Vec<Session> = []
+    index: Map<u64, u64> = Map.new()
+    book: Book = Book.new()
+    /// The newest report per agent, by `Agent.index`.
+    quotas: Vec<QuotaReport> = []
+    log: Vec<AlertEntry> = []
+    next_alert: u64 = 1
+    /// Alerts raised while live: a change means the bell should ring.
+    bells: u64 = 0
+    /// Bumped on every event, so a view can tell whether anything changed.
+    version: u64 = 0
+}
+
+pub fn Engine.new(move pricing: Pricing, now_ms: i64) -> Engine {
+    let e = Engine { pricing: move pricing }
+    e.now_ms = now_ms
+    e.book.advance(now_ms)
+    e
+}
+
+pub fn session_key(agent: Agent, id: str) -> u64 { hash_two(hash_bytes(id), agent.index() + 1) }
+
+priv fn session_at(mut e: Engine, ev: AgentEvent) -> u64 {
+    let key = session_key(ev.agent, ev.session_id)
+    if e.index.get_cloned(key) is .Some(i) { return i }
+    let i = e.sessions.len()
+    e.sessions.push(Session { key, id: ev.session_id.clone(), agent: ev.agent, first_ms: ev.timestamp_ms, last_ms: ev.timestamp_ms })
+    e.index.insert(key, i)
+    i
+}
+
+priv fn lane_at(mut s: Session, id: u64) -> u64 {
+    for i in 0..s.lanes.len() { if s.lanes[i].id == id { return i } }
+    s.lanes.push(Lane { id })
+    s.lanes.len() - 1
+}
+
+/// Drops the oldest items once `v` holds twice what is kept, so trimming is rare.
+priv fn trim_front<T>(mut v: Vec<T>, keep: u64) {
+    if v.len() < keep * 2 { return }
+    let drop_n = v.len() - keep
+    let k: u64 = 0
+    v.retain { _ => k += 1; k > drop_n }
+}
+
+pub fn Engine.apply(mut e: Engine, ev: AgentEvent) {
+    e.version += 1
+    let i = session_at(mut e, ev)
+    let cost = if ev.kind is .Turn | .TurnMore { e.pricing.cost(ev) } else { 0.0 }
+    if cost > 0.0 { e.book.add(ev.agent, ev.timestamp_ms, cost) }
+    if ev.kind is .Turn && ev.model.len() > 0 {
+        match e.pricing.find(ev.model) {
+            .Some(r) => { if e.pricing.rows[r].guess { e.sessions[i].guessed = true } }
+            .None => { if !is_free(ev.model) && ev.reported_cost <= 0.0 { e.sessions[i].unpriced = true } }
+        }
+    }
+    let li = lane_at(mut e.sessions[i], ev.lane)
+    record(mut e.sessions[i], li, ev, cost, e.now_ms)
+    if ev.kind is .Result | .Turn { judge(mut e, i, li) }
+}
+
+priv fn is_free(model: str) -> bool { model.ends_with("-free") || model.ends_with(":free") || model.starts_with("<") }
+
+priv fn record(mut s: Session, li: u64, ev: AgentEvent, cost: f64, now_ms: i64) {
+    if ev.project.len() > 0 && s.project != ev.project { s.project = ev.project.clone() }
+    if ev.model.len() > 0 && (ev.lane == 0 || s.model.len() == 0) && s.model != ev.model { s.model = ev.model.clone() }
+    if ev.timestamp_ms > s.last_ms { s.last_ms = ev.timestamp_ms }
+    if ev.timestamp_ms < s.first_ms { s.first_ms = ev.timestamp_ms }
+    match ev.kind {
+        .Turn | .TurnMore => {
+            let input = ev.tokens_in + ev.cache_read + ev.cache_write
+            s.tokens_in += ev.tokens_in
+            s.tokens_out += ev.tokens_out
+            s.cache_read += ev.cache_read
+            s.cache_write += ev.cache_write
+            s.cost += cost
+            let fresh = ev.kind is .Turn
+            if fresh { s.turns += 1; s.lanes[li].turn_no += 1 }
+            let t = TurnRec { no: s.lanes[li].turn_no, at_ms: ev.timestamp_ms, cost, input, cache_read: ev.cache_read }
+            add_turn(mut s.lanes[li].turns, t, fresh)
+            trim_front(mut s.lanes[li].turns, LANE_TURNS)
+            if ev.timestamp_ms > now_ms - BLEED_WINDOW_MS { add_turn(mut s.recent, t, fresh) }
+            charge(mut s.lanes[li].alarm, cost)
+            if s.bleed is .Some(b) { if ev.timestamp_ms >= b.since_ms { charge(mut s.bleed, cost) } }
+        }
+        .Call => {
+            s.pending += 1
+            s.lanes[li].tools.push(ToolRec {
+                call_id: ev.call_id, name: ev.tool_name.clone(), target: ev.tool_target.clone(), hash: ev.tool_input_hash
+                class: tool_class(ev.tool_name), turn: s.lanes[li].turn_no + (if ev.ahead { 1 } else { 0 }), at_ms: ev.timestamp_ms
+            })
+            trim_front(mut s.lanes[li].tools, LANE_TOOLS)
+            feed_call(mut s.feed, ev)
+        }
+        .Result => {
+            if s.pending > 0 { s.pending -= 1 }
+            s.tool_tokens += ev.result_tokens
+            let tools = s.lanes[li].tools.len()
+            while tools > 0 {
+                tools -= 1
+                if s.lanes[li].tools[tools].call_id != ev.call_id { continue }
+                finish(mut s.lanes[li].tools[tools], ev)
+                break
+            }
+            for f in mut s.feed { if f.call_id == ev.call_id { f.done = true; f.is_error = ev.is_error; f.tokens = ev.result_tokens } }
+        }
+    }
+}
+
+priv fn add_turn(mut turns: Vec<TurnRec>, t: TurnRec, fresh: bool) {
+    let n = turns.len()
+    // Tokens for a turn already counted join it, so three restatements don't read as three turns.
+    if !fresh && n > 0 {
+        let was = turns[n - 1]
+        turns[n - 1] = TurnRec { cost: was.cost + t.cost, input: was.input + t.input, cache_read: was.cache_read + t.cache_read, ..was }
+        return
+    }
+    turns.push(t)
+}
+
+priv fn charge(mut a: Option<Alarm>, cost: f64) {
+    if a is .None || cost <= 0.0 { return }
+    let was = std.mem.replace(mut a, .None)
+    match move was { .Some(x) => { x.wasted += cost; a = .Some(move x) }, .None => () }
+}
+
+priv fn finish(mut t: ToolRec, ev: AgentEvent) {
+    t.done = true
+    t.is_error = ev.is_error
+    if ev.is_error { t.sig = ev.error_sig.clone(); t.sig_hash = signature_hash(ev.error_sig) }
+}
+
+/// Keeps the newest calls by time: lanes are read one file after another.
+priv fn feed_call(mut feed: Vec<FeedRec>, ev: AgentEvent) {
+    if feed.len() >= FEED_LEN {
+        if ev.timestamp_ms < feed[0].at_ms { return }
+        let k: u64 = 0
+        feed.retain { _ => k += 1; k > 1 }
+    }
+    let rec = FeedRec { at_ms: ev.timestamp_ms, call_id: ev.call_id, name: ev.tool_name.clone(), target: ev.tool_target.clone() }
+    feed.push(move rec)
+    let i = feed.len() - 1
+    while i > 0 && feed[i - 1].at_ms > feed[i].at_ms { feed.swap(i - 1, i); i -= 1 }
+}
+
+/// Runs the loop rules on one lane and raises, updates or clears its alarm.
+priv fn judge(mut e: Engine, i: u64, li: u64) {
+    let now_turn = e.sessions[i].lanes[li].turn_no
+    let found = find_repeat_fail(e.sessions[i].lanes[li].tools.view_of(), now_turn)
+    if found is .None { found = find_thrash(e.sessions[i].lanes[li].tools.view_of(), now_turn) }
+    let was = std.mem.replace(mut e.sessions[i].lanes[li].alarm, .None)
+    let wasted = 0.0
+    if found is .Some(f) {
+        for t in e.sessions[i].lanes[li].turns { if t.no >= f.first_turn { wasted += t.cost } }
+    }
+    let next = settle(mut e, i, move was, found, wasted)
+    e.sessions[i].lanes[li].alarm = move next
+}
+
+/// The alarm after the rules ran: the old one updated, a new one logged, or none.
+priv fn settle(mut e: Engine, i: u64, move was: Option<Alarm>, found: Option<Finding>, wasted: f64) -> Option<Alarm> {
+    let .Some(f) = found else {
+        if was is .Some(a) { log_close(mut e.log, a) }
+        return .None
+    }
+    if was is .Some(a) {
+        if a.kind == f.kind {
+            let next = Alarm { kind: a.kind, since_ms: a.since_ms, hits: std.num.max(a.hits, f.hits), detail: f.detail.clone(), wasted: std.num.max(a.wasted, wasted), log_id: a.log_id }
+            log_update(mut e.log, next)
+            return .Some(move next)
+        }
+        log_close(mut e.log, a)
+    }
+    let id = e.next_alert
+    e.next_alert += 1
+    let s_at = e.sessions[i].last_ms
+    e.log.push(AlertEntry {
+        id, session: e.sessions[i].key, agent: e.sessions[i].agent, project: e.sessions[i].project.clone()
+        kind: f.kind, at_ms: s_at, wasted, detail: f.detail.clone(), active: true
+    })
+    trim_front(mut e.log, LOG_LEN)
+    if s_at > e.now_ms - ALARM_LIVE_MS { e.bells += 1 }
+    .Some(Alarm { kind: f.kind, since_ms: f.since_ms, hits: f.hits, detail: f.detail.clone(), wasted, log_id: id })
+}
+
+priv fn log_update(mut log: Vec<AlertEntry>, a: Alarm) {
+    for l in mut log { if l.id == a.log_id { l.wasted = a.wasted; l.detail = a.detail.clone() } }
+}
+
+priv fn log_close(mut log: Vec<AlertEntry>, a: Alarm) {
+    for l in mut log { if l.id == a.log_id { l.wasted = a.wasted; l.active = false } }
+}
+
+priv fn forget_before(mut turns: Vec<TurnRec>, ms: i64) { turns.retain { t => t.at_ms > ms } }
+
+/// Moves the clock on: old turns leave the burn window, and cache bleeds start or end.
+pub fn Engine.advance(mut e: Engine, now_ms: i64) {
+    e.now_ms = now_ms
+    e.book.advance(now_ms)
+    for i in 0..e.sessions.len() {
+        if e.sessions[i].recent.len() == 0 && e.sessions[i].bleed is .None { continue }
+        forget_before(mut e.sessions[i].recent, now_ms - BLEED_WINDOW_MS)
+        let found = find_cache_bleed(e.sessions[i].recent.view_of(), now_ms)
+        if found is .None && e.sessions[i].bleed is .None { continue }
+        let wasted = 0.0
+        if found is .Some(f) { for t in e.sessions[i].recent { if t.at_ms >= f.since_ms { wasted += t.cost } } }
+        let was = std.mem.replace(mut e.sessions[i].bleed, .None)
+        let next = settle(mut e, i, move was, found, wasted)
+        e.sessions[i].bleed = move next
+    }
+}
+
+pub fn Engine.report_quota(mut e: Engine, q: QuotaReport) {
+    e.version += 1
+    for i in 0..e.quotas.len() {
+        if e.quotas[i].agent == q.agent { if q.at_ms >= e.quotas[i].at_ms { e.quotas[i] = q }; return }
+    }
+    e.quotas.push(q)
+}
+
+pub fn Engine.take(mut e: Engine, mut sink: Sink) {
+    for ev in sink.events { e.apply(ev) }
+    for q in sink.quotas { e.report_quota(q) }
+    sink.events.clear()
+    sink.quotas.clear()
+}
+
+// ── what the views read ─────────────────────────────────────────────────────────────────────
+
+pub fn Session.input_tokens(s: Session) -> u64 { s.tokens_in + s.cache_read + s.cache_write }
+
+/// The share of the prompt that came from the cache, 0 to 1.
+pub fn Session.cache_ratio(s: Session) -> f64 {
+    let all = s.input_tokens()
+    if all == 0 { 0.0 } else { s.cache_read.to_f64() / all.to_f64() }
+}
+
+/// Dollars per minute: what the last minute cost.
+pub fn Session.burn(s: Session, now_ms: i64) -> f64 {
+    let sum = 0.0
+    for t in s.recent { if t.at_ms > now_ms - BURN_WINDOW_MS && t.at_ms <= now_ms { sum += t.cost } }
+    sum
+}
+
+pub fn Session.is_active(s: Session, now_ms: i64) -> bool {
+    let quiet = now_ms - s.last_ms
+    quiet < ACTIVE_MS || (s.pending > 0 && quiet < PENDING_MS)
+}
+
+/// The worst alarm on a session that is still going, or `None`.
+pub fn Session.alert(s: Session, now_ms: i64) -> Option<AlertKind> {
+    if now_ms - s.last_ms > ALARM_LIVE_MS { return .None }
+    let worst: Option<AlertKind> = if s.bleed is .Some(b) { .Some(b.kind) } else { .None }
+    for l in s.lanes {
+        if l.alarm is .Some(a) { worst = .Some(match worst { .Some(w) => worse(w, a.kind), .None => a.kind }) }
+    }
+    worst
+}
+
+/// What the session's live alarms have cost. A bleed covers every lane, so it isn't added to them.
+pub fn Session.wasted(s: Session) -> f64 {
+    let loops = 0.0
+    for l in s.lanes { if l.alarm is .Some(a) { loops += a.wasted } }
+    if s.bleed is .Some(b) { std.num.max(loops, b.wasted) } else { loops }
+}
+
+/// What the worst alarm is about.
+pub fn Session.alert_detail(s: Session, now_ms: i64) -> str {
+    let .Some(kind) = s.alert(now_ms) else { return "" }
+    for l in s.lanes { if l.alarm is .Some(a) { if a.kind == kind { return a.detail.clone() } } }
+    if s.bleed is .Some(b) { b.detail.clone() } else { "" }
+}
+
+pub fn Session.status(s: Session, now_ms: i64) -> Status {
+    if s.alert(now_ms) is .Some(_) { .Alert } else if s.is_active(now_ms) { .Running } else { .Idle }
+}
+
+pub fn Session.status_label(s: Session, now_ms: i64) -> str {
+    if s.alert(now_ms) is .Some(k) { return k.badge() }
+    if s.is_active(now_ms) { "running" } else { "idle" }
+}
+
+/// The figures of the top bar.
+@derive(Copy)
+pub struct Totals { today: f64, burn: f64, cache: f64, active: u64, sessions: u64, alerts: u64, wasted: f64 }
+
+/// `midnight_ms` is when today began where the user is.
+pub fn Engine.totals(e: Engine, midnight_ms: i64) -> Totals {
+    let t = Totals { today: 0.0, burn: 0.0, cache: 0.0, active: 0, sessions: e.sessions.len(), alerts: 0, wasted: 0.0 }
+    for a in [Agent.Claude, Agent.OpenCode, Agent.Codex, Agent.Antigravity] { t.today += e.book.sum(a, midnight_ms, e.now_ms) }
+    let read: u64 = 0
+    let all: u64 = 0
+    for s in e.sessions {
+        t.burn += s.burn(e.now_ms)
+        if s.is_active(e.now_ms) { t.active += 1 }
+        if s.alert(e.now_ms) is .Some(_) { t.alerts += 1; t.wasted += s.wasted() }
+        read += s.cache_read
+        all += s.input_tokens()
+    }
+    t.cache = if all == 0 { 0.0 } else { read.to_f64() / all.to_f64() }
+    t
+}

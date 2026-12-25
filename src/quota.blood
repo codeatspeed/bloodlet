@@ -1,0 +1,66 @@
+/// Subscription arithmetic: how much of the rolling five hours and seven days is gone.
+namespace bloodlet
+
+const FIVE_HOURS_MS: i64 = 18_000_000
+const WEEK_MS: i64 = 604_800_000
+
+/// One window of a plan.
+@derive(Copy)
+pub struct Gauge {
+    /// Percent used, from 0; over 100 when past the limit.
+    pct: f64
+    /// API-equivalent dollars spent in the window on this machine.
+    usd: f64
+    /// What one percent is worth in those dollars.
+    usd_per_pct: f64
+    /// When the window empties, or 0 when unknown.
+    resets_ms: i64
+    /// From the provider's own figure rather than our estimated allowance.
+    reported: bool
+}
+
+@derive(Copy)
+pub struct Quota { agent: Agent, five: Gauge, week: Gauge }
+
+priv const CALIBRATE_FROM_PCT: f64 = 5.0
+
+/// `reported` is the provider's percentage at `at_ms`, or negative when there is none.
+priv fn gauge(b: Book, agent: Agent, now_ms: i64, span_ms: i64, allowance: f64, reported: f64, resets_ms: i64, at_ms: i64) -> Gauge {
+    let rolling = b.sum(agent, now_ms - span_ms, now_ms)
+    let guess = allowance / 100.0
+    if reported < 0.0 || at_ms < now_ms - span_ms { return Gauge { pct: rolling / guess, usd: rolling, usd_per_pct: guess, resets_ms: 0, reported: false } }
+    let start = resets_ms - span_ms
+    let then = b.sum(agent, start, at_ms)
+    // What this machine spent while the provider counted up to `reported` shows what a percent
+    // costs. It can only show too little, when the plan is also used elsewhere, so never go below
+    // the estimate.
+    let each = if reported >= CALIBRATE_FROM_PCT { std.num.max(then / reported, guess) } else { guess }
+    // The window has emptied since the report: only what came after counts.
+    if now_ms >= resets_ms {
+        let since = b.sum(agent, resets_ms, now_ms)
+        return Gauge { pct: since / each, usd: since, usd_per_pct: each, resets_ms: 0, reported: false }
+    }
+    let since = b.sum(agent, at_ms + 60_000, now_ms)
+    Gauge { pct: reported + since / each, usd: then + since, usd_per_pct: each, resets_ms, reported: true }
+}
+
+pub fn Engine.quota(e: Engine, plan: Plan, agent: Agent) -> Quota {
+    let a = e.pricing.allowance(plan)
+    let r = QuotaReport { agent, five_hour_pct: -1.0, five_hour_resets_ms: 0, week_pct: -1.0, week_resets_ms: 0, at_ms: 0 }
+    for q in e.quotas { if q.agent == agent { r = q } }
+    Quota {
+        agent
+        five: gauge(e.book, agent, e.now_ms, FIVE_HOURS_MS, a.five_hour, r.five_hour_pct, r.five_hour_resets_ms, r.at_ms)
+        week: gauge(e.book, agent, e.now_ms, WEEK_MS, a.week, r.week_pct, r.week_resets_ms, r.at_ms)
+    }
+}
+
+/// The agent whose plan is nearest its limit, which is the one to show.
+pub fn Engine.tightest(e: Engine, plan: Plan) -> Quota {
+    let best = e.quota(plan, .Claude)
+    for a in [Agent.OpenCode, Agent.Codex, Agent.Antigravity] {
+        let q = e.quota(plan, a)
+        if std.num.max(q.five.pct, q.week.pct) > std.num.max(best.five.pct, best.week.pct) { best = q }
+    }
+    best
+}

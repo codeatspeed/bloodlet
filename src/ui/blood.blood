@@ -1,0 +1,297 @@
+/// The blood: a pixel-art title that drips, drops that fall in braille sub-pixels, and a pool that
+/// fills along the floor. It is decoration, so it may never cost legibility: it draws only in
+/// empty cells, and where it meets text it only darkens the ground behind it. Stepping it
+/// allocates nothing.
+namespace bloodlet
+
+/// `▀ ▄ █ ░ ▒ ▓`
+pub const UPPER: u32 = 0x2580
+pub const LOWER: u32 = 0x2584
+pub const FULL: u32 = 0x2588
+pub const LIGHT: u32 = 0x2591
+pub const MEDIUM: u32 = 0x2592
+pub const DARK: u32 = 0x2593
+
+pub const TITLE_COLS: u64 = 47
+pub const TITLE_ROWS: u64 = 3
+/// The title's letters on a grid of 5 by 6 pixels, one row of bits per byte, leftmost highest.
+priv const GLYPHS: [u8; 48] = [
+    0b11110, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+    0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+    0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+    0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+    0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+    0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+    0b11111, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+    0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+]
+
+priv fn lit(px: u64, py: u64) -> bool {
+    let letter = px / 6
+    let x = px % 6
+    x < 5 && letter < 8 && py < 6 && (GLYPHS[letter * 6 + py] >> (4 - x).to_u8()) & 1 == 1
+}
+
+/// Draws `BLOODLET` three rows high at `(x, y)`.
+pub fn paint_title(mut g: terminal.Grid, x: u64, y: u64, p: Palette) {
+    for row in 0..TITLE_ROWS {
+        for px in 0..TITLE_COLS {
+            let up = lit(px, row * 2)
+            let down = lit(px, row * 2 + 1)
+            if !up && !down { continue }
+            let top = if p.gore { blood_color((row * 2).to_f64() / 7.0) } else { p.bright }
+            let low = if p.gore { blood_color((row * 2 + 1).to_f64() / 7.0) } else { p.bright }
+            if up && down && p.gore { terminal.put_char(mut g, x + px, y + row, std.text.Char(UPPER), ink_on(top, low)) }
+            else if up && down { terminal.put_char(mut g, x + px, y + row, std.text.Char(FULL), ink(top)) }
+            else if up { terminal.put_char(mut g, x + px, y + row, std.text.Char(UPPER), ink(top)) }
+            else { terminal.put_char(mut g, x + px, y + row, std.text.Char(LOWER), ink(low)) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Source { Header, Border, Wound }
+
+/// One falling drop, in dots: two to a cell across, four down.
+@derive(Copy)
+pub struct Drop { alive: bool, x: u64, y: f64, speed: f64, tail: f64, end: f64, source: Source }
+
+pub const DROPS: u64 = 28
+priv const NO_DROP: Drop = Drop { alive: false, x: 0, y: 0.0, speed: 0.0, tail: 0.0, end: 0.0, source: .Header }
+/// The widest screen the pool follows; beyond it the floor stays dry.
+priv const POOL_COLS: u64 = 512
+
+/// What the blood should be doing, worked out from the spending.
+@derive(Copy)
+pub struct Flow {
+    burn: f64
+    /// The row of the worst alarm on screen.
+    wound: Option<u64> = .None
+    title_x: u64 = 0
+    title_y: u64 = 0
+    /// Where drops from the top border start.
+    border_y: u64 = 0
+    floor_y: u64
+    cols: u64
+}
+
+pub struct Blood {
+    drops: [Drop; 28] = [NO_DROP; 28]
+    /// How deep the pool is over each column, in half cells.
+    pool: [f64; 512] = [0.0; 512]
+    seed: u64 = 0x9E3779B97F4A7C15
+    /// Seconds until each source lets go of its next drop.
+    header_wait: f64 = 0.2
+    border_wait: f64 = 1.0
+    wound_wait: f64 = 0.0
+    /// Seconds since the start, for the title's drips and the wound's pulse.
+    clock: f64 = 0.0
+    /// Which cells hold text, from before any blood was drawn. Reused between frames.
+    taken: Vec<bool> = []
+}
+
+priv fn roll(mut b: Blood) -> f64 {
+    b.seed = b.seed ^ (b.seed << 13)
+    b.seed = b.seed ^ (b.seed >> 7)
+    b.seed = b.seed ^ (b.seed << 17)
+    (b.seed >> 40).to_f64() / 16_777_216.0
+}
+
+priv fn spawn(mut b: Blood, x: u64, y: f64, speed: f64, end: f64, source: Source) {
+    let tail = 3.0 + roll(mut b) * 4.0
+    for i in 0..DROPS {
+        if b.drops[i].alive { continue }
+        b.drops[i] = Drop { alive: true, x, y, speed, tail, end, source }
+        return
+    }
+}
+
+priv const GRAVITY: f64 = 60.0
+priv const POOL_MAX: f64 = 3.0
+
+/// Moves everything on by `dt` seconds.
+pub fn Blood.step(mut b: Blood, dt: f64, f: Flow) {
+    b.clock += dt
+    if f.cols < 4 { return }
+    let floor = (f.floor_y * 4).to_f64()
+    // Always: a slow drip from the title's own letters that dries up just below them.
+    b.header_wait -= dt
+    if b.header_wait <= 0.0 {
+        b.header_wait = 0.7 + roll(mut b) * 1.6
+        let px = (roll(mut b) * TITLE_COLS.to_f64()).to_u64()
+        if lit(px, 5) && f.title_x + px < f.cols {
+            let y = ((f.title_y + TITLE_ROWS) * 4).to_f64()
+            spawn(mut b, (f.title_x + px) * 2, y, 1.0, y + 14.0, .Header)
+        }
+    }
+    // From five cents a minute: drops from the top border all the way down, more as spending grows.
+    if f.burn >= 0.05 {
+        b.border_wait -= dt
+        if b.border_wait <= 0.0 {
+            b.border_wait = std.num.clamp(0.28 / f.burn, 0.35, 4.0) * (0.6 + roll(mut b) * 0.8)
+            let x = (roll(mut b) * (f.cols * 2).to_f64()).to_u64()
+            spawn(mut b, x, (f.border_y * 4).to_f64(), 4.0, floor, .Border)
+        }
+    }
+    // A loop: the offending row bleeds hard.
+    if f.wound is .Some(row) {
+        b.wound_wait -= dt
+        if b.wound_wait <= 0.0 {
+            b.wound_wait = 0.03 + roll(mut b) * 0.04
+            let x = (roll(mut b) * (f.cols * 2).to_f64()).to_u64()
+            let push = 8.0 + roll(mut b) * 14.0
+            spawn(mut b, x, ((row + 1) * 4).to_f64(), push, floor, .Wound)
+        }
+    }
+    for i in 0..DROPS {
+        let d = b.drops[i]
+        if !d.alive { continue }
+        // The title's drips cling and creep; the rest fall.
+        let speed = if d.source is .Header { d.speed + 5.0 * dt } else { std.num.min(d.speed + GRAVITY * dt, 90.0) }
+        let y = d.y + speed * dt
+        if y - d.tail >= d.end { b.drops[i] = NO_DROP; continue }
+        // It feeds the pool once, as its head reaches the floor.
+        if d.end == floor && d.y < d.end && y >= d.end { splash(mut b, d.x / 2, if d.source is .Wound { 0.9 } else { 0.35 }) }
+        b.drops[i] = Drop { y, speed, ..d }
+    }
+    settle_pool(mut b, dt, std.num.min(f.cols, POOL_COLS), f.wound is .Some(_))
+}
+
+priv fn splash(mut b: Blood, col: u64, amount: f64) {
+    for k in 0..5u64 {
+        if col + k < 2 || col + k - 2 >= POOL_COLS { continue }
+        let share = if k == 2 { 0.4 } else if k == 1 || k == 3 { 0.2 } else { 0.1 }
+        let at = col + k - 2
+        b.pool[at] = std.num.min(b.pool[at] + amount * share * 2.0, POOL_MAX)
+    }
+}
+
+/// The pool spreads level and, once nothing feeds it, dries within half a minute.
+priv fn settle_pool(mut b: Blood, dt: f64, cols: u64, fed: bool) {
+    // Past the right edge, after a splash there or a narrower window, there is no floor.
+    for x in cols..POOL_COLS { b.pool[x] = 0.0 }
+    let flow = std.num.min(dt * 3.0, 0.4)
+    let dry = dt * (if fed { 0.02 } else { 0.12 })
+    let left = b.pool[0]
+    for x in 0..cols {
+        let here = b.pool[x]
+        let right = if x + 1 < cols { b.pool[x + 1] } else { here }
+        b.pool[x] = std.num.max(here + ((left + right) * 0.5 - here) * flow - dry, 0.0)
+        left = here
+    }
+}
+
+/// Notes which cells hold something to read, and the space on either side, so that no drop ever
+/// touches a letter.
+priv fn mark_taken(mut b: Blood, g: terminal.Grid) {
+    let n = g.cols * g.rows
+    if b.taken.len() != n { b.taken = []; for _ in 0..n { b.taken.push(false) } }
+    for i in 0..n { b.taken[i] = false }
+    for y in 0..g.rows {
+        for x in 0..g.cols {
+            if is_blank(g, x, y) { continue }
+            let i = y * g.cols + x
+            b.taken[i] = true
+            if x > 0 { b.taken[i - 1] = true }
+            if x + 1 < g.cols { b.taken[i + 1] = true }
+        }
+    }
+}
+
+priv fn is_blank(g: terminal.Grid, x: u64, y: u64) -> bool {
+    let a = terminal.cell(g, x, y).a
+    let glyph = terminal.unpack_glyph(a)
+    (glyph == 0 || glyph == ' ') && terminal.unpack_width(a) == 1
+}
+
+/// Keeps the cell's glyph, colour and weight, and darkens what is behind it.
+priv fn stain(mut g: terminal.Grid, x: u64, y: u64) {
+    let i = y * g.cols + x
+    let fg = terminal.unpack_fg(g.next_b.get(i))
+    std.buf.set(mut g.next_b, i, terminal.pack_cell_b(fg, terminal.hex_color(STAIN)))
+}
+
+/// Draws the blood over a finished screen.
+pub fn Blood.paint(mut b: Blood, mut g: terminal.Grid, f: Flow) {
+    if g.cols < 4 || g.rows < 4 { return }
+    mark_taken(mut b, g)
+    paint_drips(b, mut g, f)
+    paint_pool(b, mut g, f)
+    for i in 0..DROPS { if b.drops[i].alive { paint_drop(b, mut g, b.drops[i], f) } }
+}
+
+/// The fringe under the title: a few columns whose drips lengthen and let go.
+priv fn paint_drips(b: Blood, mut g: terminal.Grid, f: Flow) {
+    let y = f.title_y + TITLE_ROWS
+    if y >= g.rows { return }
+    for px in 0..TITLE_COLS {
+        if !lit(px, 5) || (px * 7 + px / 6) % 5 > 1 { continue }
+        let x = f.title_x + px
+        if x >= g.cols || b.taken[y * g.cols + x] { continue }
+        let phase = b.clock * 0.35 + (px * 13 % 17).to_f64() / 17.0
+        let t = phase - std.f64.floor(phase)
+        let ch: u32 = if t < 0.25 { LIGHT } else if t < 0.5 { MEDIUM } else if t < 0.8 { DARK } else { UPPER }
+        terminal.put_char(mut g, x, y, std.text.Char(ch), ink(blood_color(0.95 - t * 0.35)))
+    }
+}
+
+priv fn paint_pool(b: Blood, mut g: terminal.Grid, f: Flow) {
+    for x in 0..std.num.min(g.cols, POOL_COLS) {
+        let deep = b.pool[x]
+        if deep <= 0.08 { continue }
+        for up in 0..2u64 {
+            if f.floor_y < up + 1 { break }
+            let y = f.floor_y - 1 - up
+            let level = deep - (up * 2).to_f64()
+            if level <= 0.08 { break }
+            if b.taken[y * g.cols + x] { stain(mut g, x, y); continue }
+            // Thin blood is a film, deep blood is solid.
+            let ch: u32 = if level < 0.3 { LIGHT } else if level < 0.6 { MEDIUM } else if level < 0.9 { DARK } else if level < 1.7 { LOWER } else { FULL }
+            let age = if level < 0.9 { 0.8 } else if up == 0 { 0.55 } else { 0.35 }
+            terminal.put_char(mut g, x, y, std.text.Char(ch), ink(blood_color(age)))
+        }
+    }
+}
+
+priv fn paint_drop(b: Blood, mut g: terminal.Grid, d: Drop, f: Flow) {
+    let col = d.x / 2
+    if col >= g.cols { return }
+    let head = std.num.min(d.y, d.end)
+    let from = std.num.max(d.y - d.tail, 0.0)
+    if from >= head { return }
+    let y0 = from.to_u64()
+    let y1 = head.to_u64()
+    let row = y0 / 4
+    while row <= y1 / 4 && row < f.floor_y && row < g.rows {
+        let mask: u8 = 0
+        for dot in 0..4u64 {
+            let at = row * 4 + dot
+            if at < y0 || at > y1 { continue }
+            mask = mask | (1 << (dot * 2 + d.x % 2).to_u8())
+            // The head is two dots wide where it is heaviest.
+            if at + 1 >= y1 && !(d.source is .Header) { mask = mask | (3 << (dot * 2).to_u8()) }
+        }
+        if mask != 0 {
+            if b.taken[row * g.cols + col] { stain(mut g, col, row) }
+            else {
+                let along = std.num.clamp((d.y - (row * 4 + 3).to_f64()) / (d.tail + 1.0), 0.0, 1.0)
+                let fade = if d.source is .Header { 0.35 + (d.y - (f.title_y + TITLE_ROWS).to_f64() * 4.0) / 30.0 } else { 0.0 }
+                let bg = terminal.cell_style(g, col, row).bg
+                let style = terminal.style_fg_bg(terminal.hex_color(blood_color(std.num.clamp(along * 0.7 + fade, 0.0, 0.95))), bg)
+                // A terminal without Unicode gets the package's stand-in characters.
+                if g.glyphs is .Ascii { terminal.put_braille(mut g, col, row, mask, style) }
+                else { terminal.put_char(mut g, col, row, std.text.Char(braille(mask)), style) }
+            }
+        }
+        row += 1
+    }
+}
+
+/// The braille character for a mask of dots numbered left to right, top to bottom.
+pub fn braille(mask: u8) -> u32 {
+    let m = mask.to_u32()
+    0x2800 | (m & 1) | ((m >> 1 & 1) << 3) | ((m >> 2 & 1) << 1) | ((m >> 3 & 1) << 4) | ((m >> 4 & 1) << 2) | ((m >> 5 & 1) << 5) | ((m >> 6 & 1) << 6) | ((m >> 7 & 1) << 7)
+}
+
+/// How bright a bleeding row glows right now, 0 to 1: a heartbeat about as fast as the burn.
+pub fn Blood.pulse(b: Blood) -> f64 { 0.5 + 0.5 * std.f64.sin(b.clock * 7.0) }

@@ -1,0 +1,92 @@
+/// Colours and the small text formats every view shares.
+namespace bloodlet
+
+pub const GROUND: u32 = 0x0A0A0C
+/// The faint red laid behind text that blood passes over.
+pub const STAIN: u32 = 0x260507
+
+/// The colours by role. With gore off the same roles turn grey; alarms then rely on weight and
+/// reverse video.
+@derive(Copy)
+pub struct Palette {
+    gore: bool
+    text: u32
+    bright: u32
+    dim: u32
+    faint: u32
+    line: u32
+    select: u32
+    alarm: u32
+    warn: u32
+    good: u32
+    /// The four parts of the token bar.
+    input: u32
+    cached: u32
+    output: u32
+    tool: u32
+}
+
+pub fn palette(gore: bool) -> Palette {
+    if gore {
+        Palette { gore, text: 0xC9C5C6, bright: 0xF6F1F1, dim: 0x8C8486, faint: 0x5A5254, line: 0x2A2023, select: 0x1D171A, alarm: 0xFF1E27, warn: 0xFF8A3D, good: 0x7FB88F, input: 0xFF5A4F, cached: 0x4E7D8C, output: 0xE8C27A, tool: 0x9A6BB0 }
+    } else {
+        Palette { gore, text: 0xC4C4C4, bright: 0xF2F2F2, dim: 0x8A8A8A, faint: 0x585858, line: 0x2A2A2A, select: 0x1F1F1F, alarm: 0xFFFFFF, warn: 0xDADADA, good: 0xA8A8A8, input: 0xF0F0F0, cached: 0x5C5C5C, output: 0xB4B4B4, tool: 0x868686 }
+    }
+}
+
+pub fn ink(fg: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(GROUND)) }
+pub fn ink_on(fg: u32, bg: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(bg)) }
+pub fn bold(s: terminal.Style) -> terminal.Style { terminal.style_full(s.fg, s.bg, terminal.attr_with(s.attr, terminal.ATTR_BOLD)) }
+
+/// `t` of the way from `a` to `b`, 0 to 1.
+pub fn blend(a: u32, b: u32, t: f64) -> u32 {
+    let k = std.num.clamp(t, 0.0, 1.0)
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((a >> shift) & 0xFF).to_f64()
+        let y = ((b >> shift) & 0xFF).to_f64()
+        out = out | ((x + (y - x) * k + 0.5).to_u32() << shift)
+    }
+    out
+}
+
+/// Fresh blood at 0, old at 1: `#FF1E27` to `#99000A` to `#3A0004`.
+pub fn blood_color(t: f64) -> u32 {
+    if t < 0.5 { blend(0xFF1E27, 0x99000A, t * 2.0) } else { blend(0x99000A, 0x3A0004, t * 2.0 - 1.0) }
+}
+
+/// `$14.82`; tenths of a cent below a cent, none above a thousand dollars.
+pub fn money(x: f64) -> str {
+    if x > 0.0 && x < 0.01 { return "$$${std.text.fmt_f64_fixed(x, 4)}" }
+    "$$${std.text.fmt_f64_fixed(x, if x >= 1000.0 { 0 } else { 2 })}"
+}
+
+/// Money as the plan calls for: real dollars, or what they would be at API prices.
+pub fn spend_text(x: f64, plan: Plan) -> str { if plan is .Api { money(x) } else { "~${money(x)} eq" } }
+
+/// `950`, `12.4k`, `3.1M`.
+pub fn compact(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let x = n.to_f64()
+    if n < 99_950 { return "${std.text.fmt_f64_fixed(x / 1000.0, 1)}k" }
+    if n < 999_500 { return "${std.text.fmt_f64_fixed(x / 1000.0, 0)}k" }
+    if n < 99_950_000 { return "${std.text.fmt_f64_fixed(x / 1_000_000.0, 1)}M" }
+    if n < 999_500_000 { return "${std.text.fmt_f64_fixed(x / 1_000_000.0, 0)}M" }
+    "${std.text.fmt_f64_fixed(x / 1_000_000_000.0, 1)}B"
+}
+
+pub fn percent(x: f64, decimals: u64) -> str { "${std.text.fmt_f64_fixed(x, decimals)}%" }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `15:04:05` in a zone `zone_ms` ahead of UTC.
+pub fn clock_text(ms: i64, zone_ms: i64) -> str {
+    let s = (ms + zone_ms) / 1000 % 86_400
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+}
+
+/// A model's name without what every model of its maker shares.
+pub fn short_model(model: str) -> str {
+    let m = basename(model)
+    if m.starts_with("claude-") { m[7..m.len()].clone() } else { m }
+}

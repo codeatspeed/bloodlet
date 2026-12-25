@@ -1,0 +1,14 @@
+/// `bloodlet`: a read-only, zero-proxy terminal monitor for AI coding agents.
+Package {
+    name: "bloodlet"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodlet.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

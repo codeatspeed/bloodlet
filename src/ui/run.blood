@@ -1,0 +1,195 @@
+/// The live loop: reads what is new, draws a frame, waits for a key or the next frame.
+namespace bloodlet
+
+/// What feeds the engine: the agents' own logs, or the demo's script.
+pub struct Feed {
+    collector: Collector
+    demo: Option<Demo>
+    /// Milliseconds into the demo.
+    demo_ms: i64 = 0
+}
+
+pub fn Feed.live(move c: Collector) -> Feed { Feed { collector: move c, demo: .None } }
+pub fn Feed.demo(base_ms: i64) -> Feed { Feed { collector: Collector.new(Places {}, DAY_MS), demo: .Some(Demo.new(base_ms)) } }
+
+pub struct App {
+    ui: Ui
+    engine: Engine
+    feed: Feed
+    blood: Blood = Blood {}
+    /// Bells already rung, or due before the first full read ended.
+    rung: u64 = 0
+    more: bool = true
+}
+
+pub fn App.new(o: Options, move pricing: Pricing, move feed: Feed, now_ms: i64) -> App needs { std.sys.Clock } {
+    let zone_s = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ms * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
+    let demo = feed.demo is .Some(_)
+    App {
+        ui: Ui { plan: o.plan, gore: o.gore, demo, midnight_ms: midnight_ms(now_ms), zone_ms: zone_s * 1000 }
+        engine: Engine.new(move pricing, now_ms), feed: move feed
+    }
+}
+
+/// Brings the engine up to `now_ms`, working for about `budget_ns`.
+pub fn App.advance(mut a: App, now_ms: i64, budget_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if a.feed.demo is .Some(d) {
+        let into = now_ms - d.base_ms - a.feed.demo_ms
+        if into >= DEMO_MS {
+            // Play it again, as if just started.
+            a.feed.demo_ms += DEMO_MS
+            a.engine = Engine.new(Pricing.new(), d.base_ms)
+            a.rung = 0
+            a.feed.demo = .Some(Demo.new(d.base_ms))
+            into = 0
+        }
+        let next = d.clone()
+        if into == 0 { next = Demo.new(d.base_ms) }
+        next.play(mut a.engine, into)
+        a.feed.demo = .Some(move next)
+        a.ui.midnight_ms = 0
+        a.more = false
+        return
+    }
+    a.engine.advance(now_ms)
+    a.more = a.feed.collector.pump(mut a.engine, now_ms, budget_ns)
+    a.engine.advance(now_ms)
+    a.ui.behind = a.feed.collector.behind
+    a.ui.trouble = a.feed.collector.trouble.clone()
+    if now_ms - a.ui.midnight_ms >= DAY_MS { a.ui.midnight_ms = midnight_ms(now_ms) }
+}
+
+pub fn App.flow(a: App, cols: u64, rows: u64) -> Flow {
+    let l = layout(cols, rows)
+    Flow {
+        burn: a.engine.totals(a.ui.midnight_ms).burn, wound: a.ui.wound(a.engine, l), title_x: 2, title_y: 0
+        border_y: l.names, floor_y: l.floor + 1, cols
+    }
+}
+
+/// Draws the whole screen.
+pub fn App.paint(mut a: App, mut g: terminal.Grid) {
+    if g.cols < MIN_COLS || g.rows < MIN_ROWS { paint_dashboard(mut g, a.ui, a.engine, 1.0); return }
+    a.ui.refresh(a.engine, layout(g.cols, g.rows).count)
+    paint_dashboard(mut g, a.ui, a.engine, a.blood.pulse())
+    if a.ui.gore {
+        let f = a.flow(g.cols, g.rows)
+        a.blood.paint(mut g, f)
+    }
+}
+
+/// Whether the terminal should ring: a loop has begun since the last time.
+pub fn App.take_bell(mut a: App) -> bool {
+    let due = a.engine.bells > a.rung
+    a.rung = a.engine.bells
+    due
+}
+
+/// Applies a key. Answers false to quit.
+pub fn App.on_key(mut a: App, code: u32, mods: u8, page: u64) -> bool {
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) { return false }
+    if code == 'q' { return false }
+    if code == terminal.KEY_ESCAPE { if a.ui.alerts { a.ui.alerts = false; return true }; return false }
+    if code == 'j' || code == terminal.KEY_DOWN { a.ui.move_by(a.engine, 1) }
+    else if code == 'k' || code == terminal.KEY_UP { a.ui.move_by(a.engine, -1) }
+    else if code == terminal.KEY_PAGE_DOWN { a.ui.move_by(a.engine, page.to_i64()) }
+    else if code == terminal.KEY_PAGE_UP { a.ui.move_by(a.engine, -page.to_i64()) }
+    else if code == 'g' || code == terminal.KEY_HOME { a.ui.picked = .None }
+    else if code == 's' { a.ui.sort = a.ui.sort.next() }
+    else if code == 'a' { a.ui.alerts = !a.ui.alerts }
+    else if code == 'b' { a.ui.gore = !a.ui.gore; if !a.ui.gore { a.blood = Blood {} } }
+    else if code == 'p' {
+        a.ui.plan = a.ui.plan.next()
+        // A plan's weekly window needs older logs than a day's dollars do.
+        if !(a.ui.plan is .Api) { a.feed.collector.widen(WEEK_MS) }
+    }
+    true
+}
+
+pub fn App.on_event(mut a: App, ev: terminal.Event, cols: u64, rows: u64) -> bool {
+    let l = layout(std.num.max(cols, MIN_COLS), std.num.max(rows, MIN_ROWS))
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { true } else { a.on_key(code, mods, l.count) }
+        terminal.Event.Mouse { kind, row, button, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { a.ui.move_by(a.engine, -1) }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { a.ui.move_by(a.engine, 1) }
+            else if kind == terminal.MOUSE_PRESS && button == 0 {
+                let y = row.to_u64()
+                if y >= l.rows && y < l.rows + l.count {
+                    let i = a.ui.scroll + y - l.rows
+                    if i < a.ui.rows.len() { a.ui.picked = .Some(a.engine.sessions[a.ui.rows[i]].key) }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// 25 frames a second while blood moves, four without it.
+priv const FRAME_NS: u64 = 40_000_000
+priv const CALM_FRAME_NS: u64 = 250_000_000
+
+priv fn draw(mut rt: tui.Runtime<u8>, mut a: App, now_ns: u64) {
+    let _ = rt.render_with_canvas(now_ns, |mut v| { v.col(.fill()) { v => v.canvas("bloodlet") } }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        terminal.clear(mut g)
+        a.paint(mut g)
+    })
+}
+
+/// Runs the dashboard in cells until the user quits. The exit status is the answer.
+pub fn run_tui(o: Options, move a: App) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let cfg = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, probes: false, title: "bloodlet" }
+    let host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("bloodlet: the dashboard needs a terminal; use --json or --once without one")
+        return 2
+    }
+    let ws = host.size()
+    let rt = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+    rt.note_host_size(ws)
+    let buf: [u8; 256] = [0; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity(32)
+    let last = host.now()
+    let next = last
+    // The first frame goes out before any log is opened, so the screen is never blank.
+    let first = true
+    loop {
+        if !host.is_tty() { break }
+        if rt.modes.want != 0 { if !host.apply(mut rt.modes) { break } }
+        let now = host.now()
+        if now >= next {
+            if !first || a.feed.demo is .Some(_) { a.advance(wall_ms(), if a.more { 25_000_000 } else { 5_000_000 }) }
+            let dt = std.num.min((now - last).to_f64() / 1_000_000_000.0, 0.1)
+            last = now
+            let cols = rt.cols.to_u64()
+            let rows = rt.rows.to_u64()
+            if a.ui.gore && cols >= MIN_COLS && rows >= MIN_ROWS {
+                let f = a.flow(cols, rows)
+                a.blood.step(dt, f)
+            }
+            draw(mut rt, mut a, now)
+            if !rt.flush(mut host) { break }
+            if a.take_bell() && !o.silent { if !host.write("\x07") { break } }
+            next = if first || a.more { now } else { now + (if a.ui.gore { FRAME_NS } else { CALM_FRAME_NS }) }
+            first = false
+        }
+        let kd = rt.keys.deadline
+        host.sync_input_deadline(kd)
+        let got = host.read(if kd != 0 && kd < next { kd } else { next }, mut buf)
+        if got < 0 { break }
+        events.clear()
+        let is_report = got > 0 && host.last_read_was_report()
+        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
+        rt.step_host_bytes(slice, is_report, host.now(), mut events)
+        let stay = true
+        for ev in events {
+            if ev is terminal.Event.Resize { .. } { let _ = rt.route_event(ev); next = 0; continue }
+            if !a.on_event(ev, rt.cols.to_u64(), rt.rows.to_u64()) { stay = false }
+            next = 0
+        }
+        if !stay { break }
+    }
+    terminal.Host.close(move host).to_u8()
+}

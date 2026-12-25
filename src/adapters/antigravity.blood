@@ -1,0 +1,54 @@
+/// Google Antigravity: `<home>/brain/<conversation>/.system_generated/logs/transcript.jsonl`, one
+/// line per step. A planner step carries the turn's tokens and its tool calls; the steps after it
+/// answer those calls in order, since no call has an id of its own.
+namespace bloodlet
+
+pub fn antigravity_line(mut st: Stream, line: [u8], mut sink: Sink) {
+    try { antigravity_step(mut st, std.json.Cursor.new(line), mut sink)? } catch { std.json.Bad { .. } => () }
+}
+
+priv fn antigravity_step(mut st: Stream, r: std.json.Cursor, mut sink: Sink) fails { std.json.Bad } {
+    if !(r.kind()? is .Object) { return }
+    let step = r.i64_or("step_index", st.last_step + 1)?
+    let status = r.str_or("status", "DONE")?
+    // A running step is written again when it ends, with its final figures.
+    if status == "RUNNING" || step <= st.last_step { return }
+    st.last_step = step
+    let at_ms = parse_ms(r.str_or("created_at", "")?)
+    if r.opt_str("model")? is .Some(m) { st.model = m.clone() }
+    let kind = r.str_or("type", "")?
+    let base = AgentEvent { kind: .Turn, session_id: st.session.clone(), lane: st.lane, agent: .Antigravity, project: st.project.clone(), model: st.model.clone(), timestamp_ms: at_ms }
+    if kind == "PLANNER_RESPONSE" {
+        let input = r.u64_or("input_tokens", 0)?
+        let cached = std.num.min(r.u64_or("cache_read_tokens", 0)?, input)
+        sink.events.push(AgentEvent { tokens_in: input - cached, cache_read: cached, tokens_out: r.u64_or("output_tokens", 0)?, prompt_tokens: input, ..base.clone() })
+        st.waiting.clear()
+        let .Some(calls) = r.opt_field("tool_calls")? else { return }
+        if !(calls.kind()? is .Array) { return }
+        let n: u64 = 0
+        let each = calls
+        while each.next_elem()? is .Some(call) {
+            n += 1
+            let name = call.str_or("name", "tool")?
+            let id = hash_two(hash_two(hash_bytes(st.session), step.to_u64()), n)
+            let e = AgentEvent { kind: .Call, tool_name: name.clone(), call_id: id, ..base.clone() }
+            if call.opt_field("args")? is .Some(args) { e.tool_input_hash = call_hash(name, args); e.tool_target = call_target(args) }
+            sink.events.push(move e)
+            st.waiting.push(id)
+        }
+        return
+    }
+    if st.waiting.len() == 0 || kind == "USER_INPUT" || kind == "CHECKPOINT" { return }
+    let id = st.waiting[0]
+    let k: u64 = 0
+    st.waiting.retain { _ => k += 1; k > 1 }
+    let text = r.str_or("error", "")?
+    let failed = status == "ERROR" || kind == "ERROR_MESSAGE" || text.len() > 0
+    let bytes = text.len()
+    if r.opt_field("content")? is .Some(c) {
+        let a = read_answer(c)?
+        bytes += a.bytes
+        if text.len() == 0 { text = a.text.clone() }
+    }
+    sink.events.push(AgentEvent { kind: .Result, call_id: id, is_error: failed, result_tokens: estimate_tokens(bytes), error_sig: if failed { error_signature(text) } else { "" }, ..base.clone() })
+}

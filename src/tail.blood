@@ -1,0 +1,280 @@
+/// Finds every agent's logs and follows them by byte offset. All of it is reading: files are
+/// opened for reading, one slice at a time, and closed again.
+namespace bloodlet
+
+/// Which directories to look in.
+pub struct Places {
+    claude: Vec<str> = []
+    codex: Vec<str> = []
+    antigravity: Vec<str> = []
+    opencode: Vec<str> = []
+    /// Claude Code's own settings, where it caches how much of the plan is used.
+    claude_state: Vec<str> = []
+}
+
+priv fn add_home(mut p: Places, home: str) {
+    p.claude.push("$home/.claude/projects")
+    p.claude_state.push("$home/.claude.json")
+    p.codex.push("$home/.codex/sessions")
+    p.opencode.push("$home/.local/share/opencode/opencode.db")
+    p.opencode.push("$home/Library/Application Support/opencode/opencode.db")
+    for d in [".gemini/antigravity-cli", ".gemini/antigravity", ".antigravity", ".config/antigravity"] { p.antigravity.push("$home/$d") }
+}
+
+/// The places on this machine, honouring each agent's own variables. `wsl` adds every Windows
+/// user's home under `/mnt/c/Users`.
+pub fn find_places(wsl: bool) -> Places needs { std.sys.Env, std.sys.Fs } {
+    let p = Places {}
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(d) { if d.len() > 0 { p.claude.push("$d/projects"); p.claude_state.push("$d/.claude.json") } }
+    if std.sys.Env.var("CODEX_HOME") is .Some(d) { if d.len() > 0 { p.codex.push("$d/sessions") } }
+    if std.sys.Env.var("OPENCODE_DB") is .Some(d) { if d.len() > 0 { p.opencode.push(d.clone()) } }
+    if std.sys.Env.var("ANTIGRAVITY_HOME") is .Some(d) { if d.len() > 0 { p.antigravity.push(d.clone()) } }
+    if std.sys.Env.var("HOME") is .Some(h) { if h.len() > 0 { add_home(mut p, h) } }
+    // A workspace may keep its own.
+    if std.sys.Env.var("PWD") is .Some(d) { if d.len() > 0 { p.antigravity.push("$d/.antigravity") } }
+    if wsl {
+        let users = try { std.sys.Fs.list("/mnt/c/Users")? } catch { std.sys.IoError { .. } => [] }
+        for u in users { if u.kind is .Dir && u.name != "Public" && !u.name.starts_with("Default") { add_home(mut p, "/mnt/c/Users/${u.name}") } }
+    }
+    p
+}
+
+pub struct LogFile {
+    path: str
+    agent: Agent
+    /// Everything before this byte has been read.
+    offset: u64 = 0
+    size: u64
+    modified_ms: i64
+    checked_ms: i64 = 0
+    stream: Stream
+}
+
+pub struct Collector {
+    places: Places
+    /// Files untouched since longer than this are left alone.
+    window_ms: i64
+    files: Vec<LogFile> = []
+    known: Map<u64, u64> = Map.new()
+    billed: Map<u64, Billed> = Map.new()
+    databases: Vec<OpenCode> = []
+    /// Antigravity conversations' projects, by id.
+    workspaces: Map<str, str> = Map.new()
+    next_scan_ms: i64 = 0
+    next_state_ms: i64 = 0
+    state_stamp: u64 = 0
+    /// Each file's bytes left to read, summed, when last counted.
+    behind: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    sink: Sink = Sink {}
+    /// Something an adapter could not read, for the footer.
+    trouble: str = ""
+}
+
+pub const DAY_MS: i64 = 86_400_000
+priv const CHUNK: u64 = 262_144
+/// A line longer than this is not a record worth the memory.
+priv const LINE_MAX: u64 = 134_217_728
+priv const SCAN_EVERY_MS: i64 = 2_000
+priv const HOT_MS: i64 = 600_000
+
+pub fn Collector.new(move places: Places, window_ms: i64) -> Collector { Collector { places: move places, window_ms } }
+
+/// Looks further back from now on, for logs that were too old before.
+pub fn Collector.widen(mut c: Collector, window_ms: i64) {
+    if window_ms <= c.window_ms { return }
+    c.window_ms = window_ms
+    c.next_scan_ms = 0
+}
+
+priv fn ends_jsonl(name: str) -> bool { name.ends_with(".jsonl") }
+
+/// Notes a log file if it is new and recent enough.
+priv fn offer(mut c: Collector, path: str, agent: Agent, session: str, lane: u64, project: str, now_ms: i64) needs { std.sys.Fs } {
+    let key = hash_bytes(path)
+    if c.known.contains(key) { return }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return }
+    let modified_ms = st.modified.ns / 1_000_000
+    if !(st.kind is .File) || modified_ms < now_ms - c.window_ms { return }
+    c.known.insert(key, c.files.len())
+    c.files.push(LogFile { path: path.clone(), agent, size: st.len, modified_ms, checked_ms: now_ms, stream: Stream { file: key, session: session.clone(), lane, project: project.clone() } })
+}
+
+/// Walks `dir` for `.jsonl` files, `depth` levels down.
+priv fn walk(mut c: Collector, dir: str, agent: Agent, session: str, depth: u64, now_ms: i64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for d in entries {
+        let path = "$dir/${d.name}"
+        if d.kind is .File && ends_jsonl(d.name) {
+            let stem = d.name[0..d.name.len() - 6].clone()
+            // Claude's subagents belong to the session whose directory they are in.
+            if session.len() > 0 { offer(mut c, path, agent, session, hash_bytes(stem), "", now_ms) }
+            else { offer(mut c, path, agent, stem, 0, "", now_ms) }
+        } else if d.kind is .Dir && depth > 0 && !(d.name is "memory" | "tool-results") {
+            // Under Claude's `<project>/<uuid>/` every file is a subagent of `<uuid>`.
+            walk(mut c, path, agent, if agent is .Claude && depth == CLAUDE_DEPTH - 1 { d.name } else { session }, depth - 1, now_ms)
+        }
+    }
+}
+
+priv const CLAUDE_DEPTH: u64 = 5
+priv const CODEX_DEPTH: u64 = 3
+
+priv fn scan_antigravity(mut c: Collector, home: str, now_ms: i64) needs { std.sys.Fs } {
+    let talks = try { std.sys.Fs.list("$home/brain")? } catch { std.sys.IoError { .. } => return }
+    // The history only adds project names, so without it, or a line of it, all else still works.
+    let read: Option<str> = try std.sys.Fs.read_text("$home/history.jsonl")
+    if read is .Some(history) {
+        for line in history.lines() {
+            let r = std.json.Cursor.new(line)
+            if (try r.str_or("conversationId", "")) is .Ok(id) && id.len() > 0 {
+                if (try r.str_or("workspace", "")) is .Ok(dir) { c.workspaces.insert(id.clone(), basename(dir)) }
+            }
+        }
+    }
+    for t in talks {
+        if !(t.kind is .Dir) { continue }
+        let project = c.workspaces.get_cloned_str(t.name) ?? ""
+        offer(mut c, "$home/brain/${t.name}/.system_generated/logs/transcript.jsonl", .Antigravity, t.name, 0, project, now_ms)
+    }
+}
+
+/// Looks for new logs everywhere. Missing agents cost one failed listing each.
+pub fn Collector.scan(mut c: Collector, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let first = c.files.len()
+    for d in c.places.claude.clone() { walk(mut c, d, .Claude, "", CLAUDE_DEPTH, now_ms) }
+    for d in c.places.codex.clone() { walk(mut c, d, .Codex, "", CODEX_DEPTH, now_ms) }
+    for d in c.places.antigravity.clone() { scan_antigravity(mut c, d, now_ms) }
+    for d in c.places.opencode.clone() {
+        if c.databases.any({ o => o.path == d }) { continue }
+        let there = try { std.sys.Fs.stat(d)?.kind is .File } catch { std.sys.IoError { .. } => false }
+        if there { c.databases.push(OpenCode { path: d.clone() }) }
+    }
+    // The newest first: what is running now shows up at once, history fills in behind it.
+    if first == 0 {
+        c.files.sort_by_key { f => -f.modified_ms }
+        for i in 0..c.files.len() { c.known.insert(c.files[i].stream.file, i) }
+    }
+    // A machine with very many logs is scanned less often, so looking never costs over 1%.
+    let took_ms = ((std.sys.Clock.now() - t0) / 1_000_000).to_i64()
+    c.next_scan_ms = now_ms + std.num.max(SCAN_EVERY_MS, took_ms * 100)
+}
+
+/// Reads the next slice of file `i`. Answers whether it read anything.
+priv fn read_slice(mut c: Collector, i: u64) -> bool needs { std.sys.Fs } {
+    let from = c.files[i].offset
+    if from >= c.files[i].size { return false }
+    let want = CHUNK
+    let path = c.files[i].path.clone()
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => { c.files[i].offset = c.files[i].size; return false } }
+    let end: u64 = 0
+    let ok = try {
+        loop {
+            c.buf.clear()
+            let got = std.sys.Fs.read_at(fd, from, want, mut c.buf)?
+            if got == 0 { break true }
+            // Only whole lines: what follows the last newline is still being written.
+            if std.bytes.rfind_byte(c.buf.view_of(), '\n') is .Some(nl) { end = nl + 1; break true }
+            if got < want { break true }
+            if want >= LINE_MAX { c.files[i].offset = from + got; break true }
+            want *= 4
+        }
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok || end == 0 {
+        // Nothing complete yet. Wait for the file to grow before trying again.
+        if c.files[i].offset == from { c.files[i].size = from }
+        return false
+    }
+    let at: u64 = 0
+    while at < end {
+        let nl = std.bytes.find_byte(c.buf.view_of(), at, end, '\n')
+        if nl > at { feed(mut c.billed, mut c.files[i], c.buf.view_of()[at..nl], mut c.sink) }
+        at = nl + 1
+    }
+    c.files[i].offset = from + end
+    true
+}
+
+priv fn feed(mut billed: Map<u64, Billed>, mut f: LogFile, line: [u8], mut sink: Sink) {
+    match f.agent {
+        .Claude => claude_line(mut billed, mut f.stream, line, mut sink)
+        .Codex => codex_line(mut f.stream, line, mut sink)
+        .Antigravity => antigravity_line(mut f.stream, line, mut sink)
+        .OpenCode => ()
+    }
+}
+
+/// Notices growth. Files written in the last ten minutes are checked every time, others seldom.
+priv fn check_sizes(mut c: Collector, now_ms: i64) needs { std.sys.Fs } {
+    c.behind = 0
+    for f in mut c.files {
+        let every: i64 = if now_ms - f.modified_ms < HOT_MS { 200 } else { 2_000 }
+        if now_ms - f.checked_ms >= every {
+            f.checked_ms = now_ms
+            let st = try { std.sys.Fs.stat(f.path)? } catch { std.sys.IoError { .. } => continue }
+            let grown = st.modified.ns / 1_000_000 != f.modified_ms || st.len > f.size
+            f.modified_ms = st.modified.ns / 1_000_000
+            // A file that shrank was replaced; its old lines were counted, so go on from its end.
+            if st.len < f.offset { f.offset = st.len }
+            if grown || st.len < f.size { f.size = st.len }
+        }
+        if f.size > f.offset { c.behind += f.size - f.offset }
+    }
+}
+
+/// One round of work, no longer than `budget_ns` give or take a slice. What it found is applied
+/// to `e`. Answers whether more is waiting.
+pub fn Collector.pump(mut c: Collector, mut e: Engine, now_ms: i64, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + budget_ns
+    if now_ms >= c.next_scan_ms { c.scan(now_ms) }
+    check_sizes(mut c, now_ms)
+    c.trouble = ""
+    for o in mut c.databases {
+        o.poll(now_ms - c.window_ms, now_ms, mut c.sink)
+        if o.trouble.len() > 0 { c.trouble = "opencode: ${o.trouble}" }
+    }
+    if now_ms >= c.next_state_ms { c.next_state_ms = now_ms + 5_000; read_claude_quota(mut c) }
+    e.take(mut c.sink)
+    for i in 0..c.files.len() {
+        while c.files[i].offset < c.files[i].size {
+            if std.sys.Clock.now() >= until { return true }
+            let before = c.files[i].offset
+            let more = read_slice(mut c, i)
+            c.behind = c.behind.saturating_sub(c.files[i].offset - before)
+            e.take(mut c.sink)
+            if !more { break }
+        }
+    }
+    c.behind = 0
+    false
+}
+
+/// Claude Code caches what its server says about the plan. Nothing else in that file is read.
+priv fn read_claude_quota(mut c: Collector) needs { std.sys.Fs } {
+    for p in c.places.claude_state.clone() {
+        let st = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => continue }
+        let stamp = hash_two(st.len, st.modified.ns.to_u64())
+        if stamp == c.state_stamp { return }
+        c.state_stamp = stamp
+        let text = try { std.sys.Fs.read_text(p)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let q = try { claude_quota(text)? } catch { std.json.Bad { .. } => .None }
+        if q is .Some(r) { c.sink.quotas.push(r) }
+        return
+    }
+}
+
+pub fn claude_quota(text: str) -> Option<QuotaReport> fails { std.json.Bad } {
+    let .Some(u) = std.json.Cursor.new(text).opt_field("cachedUsageUtilization")? else { return .None }
+    if !(u.kind()? is .Object) { return .None }
+    let .Some(all) = u.opt_field("utilization")? else { return .None }
+    let q = QuotaReport { agent: .Claude, five_hour_pct: -1.0, five_hour_resets_ms: 0, week_pct: -1.0, week_resets_ms: 0, at_ms: u.i64_or("fetchedAtMs", 0)? }
+    if all.opt_field("five_hour")? is .Some(w) {
+        if w.kind()? is .Object { q.five_hour_pct = w.f64_or("utilization_precise", w.f64_or("utilization", 0.0)?)?; q.five_hour_resets_ms = parse_ms(w.str_or("resets_at", "")?) }
+    }
+    if all.opt_field("seven_day")? is .Some(w) {
+        if w.kind()? is .Object { q.week_pct = w.f64_or("utilization_precise", w.f64_or("utilization", 0.0)?)?; q.week_resets_ms = parse_ms(w.str_or("resets_at", "")?) }
+    }
+    .Some(q)
+}

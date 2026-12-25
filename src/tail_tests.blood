@@ -1,0 +1,174 @@
+namespace bloodlet
+
+priv const NOW: i64 = 1_798_124_460_000
+
+priv fn sql(mut db: bsqlite.Database, text: str) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = db.exec(text)?; }
+
+priv fn oc_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    sql(mut db, "create table session (id text primary key, parent_id text, directory text not null, time_updated integer not null)")?
+    sql(mut db, "create table message (id text primary key, session_id text not null, time_created integer not null, time_updated integer not null, data text not null)")?
+    sql(mut db, "create table part (id text primary key, message_id text not null, session_id text not null, time_created integer not null, time_updated integer not null, data text not null)")?
+}
+
+priv fn add_message(mut db: bsqlite.Database, id: str, session: str, data: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    sql(mut db, "insert into message values ('$id', '$session', $NOW, $NOW, '$data')")?
+}
+
+priv fn add_part(mut db: bsqlite.Database, id: str, message: str, session: str, data: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    sql(mut db, "insert into part values ('$id', '$message', '$session', $NOW, $NOW, '$data')")?
+}
+
+priv fn oc_turn_json(input: u64, output: u64, cost: str, done: str) -> str {
+    "{\"role\":\"assistant\",\"modelID\":\"claude-opus-5-6\",\"providerID\":\"anthropic\",\"cost\":$cost,\"tokens\":{\"input\":$input,\"output\":$output,\"reasoning\":5,\"cache\":{\"read\":800,\"write\":100}},\"time\":{\"created\":1798124400000$done}}"
+}
+
+priv const OC_FAILED_BASH: str = "{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"c\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"npm test\"},\"output\":\"1 test failed\",\"metadata\":{\"exit\":1},\"time\":{\"start\":1798124401000,\"end\":1798124402000}}}"
+priv const OC_RUNNING: str = "{\"type\":\"tool\",\"tool\":\"edit\",\"callID\":\"d\",\"state\":{\"status\":\"running\",\"input\":{\"filePath\":\"/p/a.ts\"},\"time\":{\"start\":1798124403000}}}"
+
+test "OpenCode: sessions, turns and tool calls come out of the database, which is left untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("opencode.db")?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            oc_schema(mut db)?
+            sql(mut db, "insert into session values ('s1', null, '/home/me/web', $NOW), ('kid', 's1', '/home/me/web', $NOW), ('old', null, '/home/me/old', 5)")?
+            add_message(mut db, "u1", "s1", "{\"role\":\"user\",\"time\":{\"created\":1}}")?
+            add_message(mut db, "m1", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
+            add_part(mut db, "p0", "m1", "s1", "{\"type\":\"step-start\"}")?
+            add_part(mut db, "p1", "m1", "s1", OC_FAILED_BASH)?
+            add_part(mut db, "p2", "m1", "s1", "{\"type\":\"step-finish\",\"cost\":0.25,\"tokens\":{\"input\":100}}")?
+            add_part(mut db, "p3", "m1", "s1", "{\"type\":\"compaction\",\"auto\":true}")?
+            add_message(mut db, "k1", "kid", oc_turn_json(10, 5, "0.05", ",\"completed\":1798124402500"))?
+            add_message(mut db, "o1", "old", oc_turn_json(10, 5, "9", ",\"completed\":6"))?
+        }
+        let before = std.sys.Fs.read(path)?
+        let o = OpenCode { path: path.clone() }
+        let sink = Sink {}
+        o.poll(NOW - DAY_MS, NOW, mut sink)
+        assert o.trouble == ""
+        let e = Engine.new(Pricing.new(), NOW)
+        e.take(mut sink)
+        // The subagent counts under its parent; yesterday's session isn't read.
+        assert e.sessions.len() == 1
+        let s = e.sessions[0]
+        assert s.id == "s1" && s.project == "web" && s.turns == 2 && s.lanes.len() == 2
+        assert s.tokens_in == 110 && s.tokens_out == 35 && s.cache_read == 1600 && s.cache_write == 200
+        assert s.cost > 0.2999 && s.cost < 0.3001
+        // Exit code 1 is a failure, though OpenCode calls the part completed.
+        assert s.feed.len() == 1 && s.feed[0].done && s.feed[0].is_error && s.feed[0].target == "npm test"
+        assert std.sys.Fs.read(path)? == before
+        assert !std.sys.Fs.exists("$path-journal")? && !std.sys.Fs.exists("$path-wal")? && !std.sys.Fs.exists("$path-shm")?
+    }
+}
+
+test "OpenCode: later looks report only what is new, and finish what was running" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("opencode.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        oc_schema(mut db)?
+        sql(mut db, "insert into session values ('s1', null, '/home/me/web', $NOW)")?
+        add_message(mut db, "m1", "s1", oc_turn_json(100, 20, "0.25", ",\"completed\":1798124402500"))?
+        let o = OpenCode { path: path.clone() }
+        let sink = Sink {}
+        o.poll(NOW - DAY_MS, NOW, mut sink)
+        assert sink.events.len() == 1
+        sink.events.clear()
+        add_message(mut db, "m2", "s1", "{\"role\":\"assistant\",\"modelID\":\"claude-opus-5-6\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1798124403000}}")?
+        add_part(mut db, "p9", "m2", "s1", OC_RUNNING)?
+        o.poll(NOW - DAY_MS, NOW + 600, mut sink)
+        assert o.trouble == ""
+        assert sink.events.len() == 1
+        assert sink.events[0].kind is .Call && sink.events[0].tool_target == "/p/a.ts"
+        sink.events.clear()
+        let finished = OC_RUNNING.replace("running", "error").replace("\"time\"", "\"error\":\"no match\",\"time\"")
+        sql(mut db, "update part set data = '$finished' where id = 'p9'")?
+        let done = oc_turn_json(7, 3, "0.1", ",\"completed\":1798124404000")
+        sql(mut db, "update message set data = '$done' where id = 'm2'")?
+        o.poll(NOW - DAY_MS, NOW + 1200, mut sink)
+        assert sink.events.len() == 2
+        assert sink.events[0].kind is .Result && sink.events[0].is_error && sink.events[0].error_sig == "no match"
+        assert sink.events[1].kind is .Turn && sink.events[1].tokens_in == 7
+    }
+}
+
+priv fn claude_reply(n: u64) -> str { "{\"message\":{\"model\":\"claude-opus-5-6\",\"id\":\"m$n\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}},\"type\":\"assistant\",\"timestamp\":\"2026-12-24T15:00:00.000Z\",\"cwd\":\"/x/shop\",\"sessionId\":\"s1\"}\n" }
+
+test "logs are followed by byte offset, and half a line waits for its other half" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = dir.join("claude/-x-shop")?
+        std.sys.Fs.make_dir_all("$project/s1/subagents")?
+        let log = "$project/s1.jsonl"
+        std.sys.write_text(log, claude_reply(1))?
+        std.sys.write_text("$project/s1/subagents/agent-a.jsonl", claude_reply(9))?
+        std.sys.write_text("$project/notes.txt", claude_reply(5))?
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let e = Engine.new(Pricing.new(), now)
+        let c = Collector.new(Places { claude: [dir.join("claude")?] , codex: ["/nonexistent/codex"], opencode: ["/nonexistent/db"], antigravity: ["/nonexistent/ag"] }, DAY_MS)
+        assert !c.pump(mut e, now, 1_000_000_000)
+        assert e.sessions.len() == 1 && e.sessions[0].turns == 2 && e.sessions[0].lanes.len() == 2
+        let two = claude_reply(2)
+        std.sys.write_text(log, "${claude_reply(1)}${two[0..60]}")?
+        c.pump(mut e, now + 5_000, 1_000_000_000)
+        assert e.sessions[0].turns == 2
+        std.sys.write_text(log, "${claude_reply(1)}$two${claude_reply(3)}")?
+        c.pump(mut e, now + 10_000, 1_000_000_000)
+        assert e.sessions[0].turns == 4
+        // A session started while watching is found too.
+        std.sys.write_text("$project/s2.jsonl", claude_reply(4).replace("\"s1\"", "\"s2\""))?
+        c.pump(mut e, now + 15_000, 1_000_000_000)
+        assert e.sessions.len() == 2
+    }
+}
+
+test "logs older than the window are left alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodlet-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("claude/p")?)?
+        std.sys.write_text(dir.join("claude/p/s1.jsonl")?, claude_reply(1))?
+        let tomorrow = std.sys.Clock.wall().ns / 1_000_000 + DAY_MS + 60_000
+        let e = Engine.new(Pricing.new(), tomorrow)
+        let c = Collector.new(Places { claude: [dir.join("claude")?] }, DAY_MS)
+        c.pump(mut e, tomorrow, 1_000_000_000)
+        assert c.files.len() == 0 && e.sessions.len() == 0
+    }
+}
+
+test "a snapshot is one line of valid JSON with the alert in it" {
+    let e = Engine.new(Pricing.new(), NOW)
+    for n in 0..3u64 {
+        let base = AgentEvent { kind: .Turn, session_id: "s\"1", agent: .OpenCode, project: "web", model: "claude-opus-5-6", timestamp_ms: NOW, tokens_in: 1000 }
+        e.apply(base)
+        e.apply(AgentEvent { kind: .Call, tool_name: "bash", tool_target: "make", tool_input_hash: 7, call_id: n, ..base.clone() })
+        e.apply(AgentEvent { kind: .Result, call_id: n, is_error: true, error_sig: "no \"rule\"", ..base.clone() })
+    }
+    let out = std.bytes.Bytes.new()
+    render_json(e, .Max, 0, false, true, mut out)
+    let text = out.to_str()?
+    assert text.ends_with("}\n") && text.lines().len() == 1
+    let root = std.json.Cursor.new(text)
+    let s = root.field("sessions")?.index(0)?
+    assert s.field("id")?.as_str()? == "s\"1"
+    assert s.field("status")?.as_str()? == "LOOP!"
+    assert s.field("alerts")?.index(0)?.field("kind")?.as_str()? == "REPEAT_FAIL"
+    assert s.field("alerts")?.index(0)?.field("wasted_quota_pct")?.as_f64()? > 0.0
+    assert root.field("totals")?.field("alerts")?.as_u64()? == 1
+    assert root.field("quota")?.field("five_hour")?.field("source")?.as_str()? == "estimate"
+}
+
+test "the command line" {
+    let .Ok(o) = parse_options(["--plan", "max", "--no-gore", "--silent"]) else { assert false; return }
+    assert o.plan is .Max && !o.gore && o.silent && !o.json
+    let .Ok(p) = parse_options(["--plan=pro"]) else { assert false; return }
+    assert p.plan is .Pro
+    assert parse_options(["--plan"]) is .Err(_)
+    assert parse_options(["--what"]) is .Err(_)
+}

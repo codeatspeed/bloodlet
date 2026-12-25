@@ -1,0 +1,50 @@
+namespace bloodlet
+
+priv const BASE: i64 = 1_798_124_400_000
+
+priv fn demo_at(real_ms: i64) -> Engine {
+    let e = Engine.new(Pricing.new(), BASE)
+    let d = Demo.new(BASE)
+    // The frames a real run draws, 40 ms apart.
+    let t: i64 = 0
+    while t < real_ms { d.play(mut e, t); t += 40 }
+    d.play(mut e, real_ms)
+    e
+}
+
+priv fn opencode_of(e: Engine) -> Session {
+    for s in e.sessions { if s.agent is .OpenCode { return s.clone() } }
+    Session { key: 0, id: "", agent: .Claude }
+}
+
+test "demo: four sessions, and OpenCode idles at four cents a minute" {
+    let e = demo_at(0)
+    assert e.visible(.Burn).len() == 4
+    let o = opencode_of(e)
+    let burn = o.burn(e.now_ms)
+    assert burn > 0.0399 && burn < 0.0401
+    assert e.totals(0).alerts == 0
+}
+
+test "demo: at second five OpenCode burns $1.85 a minute in a REPEAT_FAIL loop, and not before" {
+    let before = demo_at(4_960)
+    assert before.totals(0).alerts == 0 && before.bells == 0
+    let e = demo_at(5_000)
+    let o = opencode_of(e)
+    assert o.alert(e.now_ms) is .Some(.RepeatFail)
+    let burn = o.burn(e.now_ms)
+    assert burn > 1.8499 && burn < 1.8501
+    assert e.bells == 1
+    assert e.sessions[e.visible(.Burn)[0]].agent is .OpenCode
+}
+
+test "demo: the loop holds its rate and its cost climbs to the end" {
+    let e = demo_at(DEMO_MS)
+    let o = opencode_of(e)
+    assert o.alert(e.now_ms) is .Some(.RepeatFail)
+    let burn = o.burn(e.now_ms)
+    assert burn > 1.8499 && burn < 1.8501
+    let wasted = o.wasted()
+    assert wasted > 4.16 && wasted < 4.17
+    assert e.totals(0).alerts == 1 && e.bells == 1
+}

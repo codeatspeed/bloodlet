@@ -1,0 +1,204 @@
+/// The one event shape every agent's log is turned into, and the helpers adapters share.
+namespace bloodlet
+
+@derive(Copy, Eq, Hash)
+pub enum Agent { Claude, OpenCode, Codex, Antigravity }
+
+pub const AGENTS: u64 = 4
+
+pub fn Agent.label(a: Agent) -> str {
+    match a { .Claude => "claude", .OpenCode => "opencode", .Codex => "codex", .Antigravity => "antigravity" }
+}
+
+pub fn Agent.index(a: Agent) -> u64 {
+    match a { .Claude => 0, .OpenCode => 1, .Codex => 2, .Antigravity => 3 }
+}
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    /// One model response: a turn, with its tokens.
+    Turn
+    /// More tokens for a turn already reported, when a log restates a message.
+    TurnMore
+    /// The model called a tool.
+    Call
+    /// A tool answered.
+    Result
+}
+
+pub struct AgentEvent {
+    kind: EventKind
+    session_id: str
+    /// Which stream inside the session this belongs to. Subagents run beside the main agent, and
+    /// each has its own turns and its own loops.
+    lane: u64 = 0
+    agent: Agent
+    project: str = ""
+    model: str = ""
+    timestamp_ms: i64
+    /// Fresh input: neither read from the cache nor written to it.
+    tokens_in: u64 = 0
+    tokens_out: u64 = 0
+    cache_read: u64 = 0
+    /// All cache writes; `cache_write_1h` of them were for the dearer one-hour cache.
+    cache_write: u64 = 0
+    cache_write_1h: u64 = 0
+    /// The whole prompt, which decides whether long-context prices apply. 0: the sum of the above.
+    prompt_tokens: u64 = 0
+    /// The response ran in a provider's double-price fast mode.
+    fast: bool = false
+    /// What the agent itself says it cost, when it says more than zero.
+    reported_cost: f64 = 0.0
+    tool_name: str = ""
+    /// The file, command or pattern, cut short, to show a person.
+    tool_target: str = ""
+    tool_input_hash: u64 = 0
+    /// Pairs a `Result` with its `Call`.
+    call_id: u64 = 0
+    /// The log writes this call or result before the turn that made it (Codex does).
+    ahead: bool = false
+    /// Size of the tool's answer, in estimated tokens.
+    result_tokens: u64 = 0
+    is_error: bool = false
+    error_sig: str = ""
+}
+
+/// What a provider says about the subscription window, as opposed to our own arithmetic.
+@derive(Copy)
+pub struct QuotaReport { agent: Agent, five_hour_pct: f64, five_hour_resets_ms: i64, week_pct: f64, week_resets_ms: i64, at_ms: i64 }
+
+/// Where adapters put what they find.
+pub struct Sink { events: Vec<AgentEvent> = [], quotas: Vec<QuotaReport> = [] }
+
+pub const ERROR_SIG_LEN: u64 = 120
+priv const TARGET_LEN: u64 = 60
+/// An answer longer than this was cut or was an image, so its size says little about tokens.
+priv const RESULT_TOKENS_MAX: u64 = 25_000
+
+pub fn hash_bytes(b: [u8]) -> u64 { std.hash.xxh64(b, 0) }
+
+pub fn hash_two(a: u64, b: u64) -> u64 { (a.rotate_left(23) ^ b).wrapping_mul(0x9E3779B97F4A7C15) ^ (a >> 7) }
+
+/// Rough tokens in `bytes` bytes of tool output.
+pub fn estimate_tokens(bytes: u64) -> u64 { std.num.min((bytes + 3) / 4, RESULT_TOKENS_MAX) }
+
+/// `s` on one line without control characters, at most `max` bytes, never cutting a character.
+pub fn squash(s: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(s.len(), max) + 1)
+    let gap = false
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= ' ' || c == 0x7f { gap = out.len() > 0; continue }
+        if gap { out.push_byte(' '); gap = false }
+        // Four spare bytes let the last character finish before it is measured.
+        if out.len() >= max + 4 { break }
+        out.push_byte(c)
+    }
+    let t = std.text.from_utf8_lossy(out.view_of())
+    if t.len() <= max { return t }
+    t[0..t.floor_char_boundary(max)].clone()
+}
+
+/// The first line of trouble in a tool's answer, short enough to compare and show.
+pub fn error_signature(text: str) -> str { squash(text, ERROR_SIG_LEN) }
+
+/// A hash of `sig` that ignores digits, so timings, line numbers and process ids don't make the
+/// same failure look new.
+pub fn signature_hash(sig: str) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(sig.len())
+    let b: [u8] = sig
+    for i in 0..b.len() { if b[i] < '0' || b[i] > '9' { out.push_byte(b[i]) } }
+    hash_bytes(out.view_of())
+}
+
+/// Input fields that describe a call without changing what it does.
+priv fn is_cosmetic(key: [u8]) -> bool {
+    let k = std.text.from_utf8_lossy(key)
+    match k {
+        "description" | "timeout" | "timeout_ms" | "run_in_background" | "yield_time_ms" | "max_output_tokens" | "toolSummary" | "toolAction" | "WaitMsBeforeAsync" | "justification" => true
+        _ => false
+    }
+}
+
+/// Folds raw JSON text so runs of spaces and escaped newlines hash alike.
+priv fn push_folded(mut out: std.bytes.Bytes, raw: [u8]) {
+    let i: u64 = 0
+    let gap = false
+    while i < raw.len() {
+        let c = raw[i]
+        let escaped = c == '\\' && i + 1 < raw.len() && (raw[i + 1] == 'n' || raw[i + 1] == 't' || raw[i + 1] == 'r')
+        if escaped { i += 2; gap = true; continue }
+        i += 1
+        if c <= ' ' { gap = true; continue }
+        if gap { out.push_byte(' '); gap = false }
+        out.push_byte(c)
+    }
+}
+
+/// The hash of a tool call: its name, and its input with cosmetic fields and spacing left out.
+pub fn call_hash(name: str, input: std.json.Cursor) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(name)
+    let done = try {
+        if input.kind()? is .Object {
+            let c = input
+            while c.next_field()? is .Some(f) {
+                if is_cosmetic(f.key_raw) { continue }
+                out.push_byte(0)
+                out.push_bytes(f.key_raw)
+                out.push_byte(1)
+                push_folded(mut out, f.value.raw()?)
+            }
+        } else { push_folded(mut out, input.raw()?) }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !done { out.push_byte(2) }
+    hash_bytes(out.view_of())
+}
+
+priv const TARGET_KEYS: [str; 14] = ["file_path", "filePath", "path", "notebook_path", "command", "cmd", "CommandLine", "AbsolutePath", "TargetFile", "Path", "pattern", "query", "url", "prompt"]
+
+/// What a call is about, for a person: the file it touches, the command it runs, the text it
+/// looks for.
+pub fn call_target(input: std.json.Cursor) -> str {
+    for k in TARGET_KEYS {
+        let v = try { input.opt_str(k)? } catch { std.json.Bad { .. } => .None }
+        if v is .Some(s) {
+            // Antigravity quotes each value a second time.
+            let bare = if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() }
+            return squash(bare, TARGET_LEN)
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq)
+pub enum ToolClass { Edit, Shell, Look, Other }
+
+/// What kind of thing a tool does, whichever agent it belongs to.
+pub fn tool_class(name: str) -> ToolClass {
+    match std.text.ascii_lower_str(name) {
+        "edit" | "multiedit" | "write" | "notebookedit" | "apply_patch" | "patch" | "str_replace" | "write_to_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "edit_file" => .Edit
+        "bash" | "shell" | "exec" | "exec_command" | "run_command" | "local_shell" | "write_stdin" => .Shell
+        "read" | "grep" | "glob" | "ls" | "list" | "view_file" | "read_file" | "list_dir" | "grep_search" | "find_by_name" | "todowrite" | "taskupdate" | "codesearch" | "webfetch" | "websearch" => .Look
+        _ => .Other
+    }
+}
+
+/// The last part of a path: a project's name.
+pub fn basename(path: str) -> str {
+    let end = path.len()
+    let b: [u8] = path
+    while end > 1 && b[end - 1] == '/' { end -= 1 }
+    let start = end
+    while start > 0 && b[start - 1] != '/' { start -= 1 }
+    if start == end { path.clone() } else { path[start..end].clone() }
+}
+
+/// Milliseconds since 1970 for an RFC 3339 time, or 0.
+pub fn parse_ms(s: str) -> i64 {
+    try { std.time.parse_rfc3339(s)?.ns / 1_000_000 } catch { std.Malformed { .. } => 0 }
+}
+
+pub fn has(line: [u8], needle: [u8]) -> bool { std.bytes.find(line, 0, line.len(), needle) < line.len() }

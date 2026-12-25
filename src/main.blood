@@ -1,0 +1,152 @@
+/// `bloodlet`: a read-only, zero-proxy monitor for what AI coding agents are spending.
+namespace bloodlet
+
+pub const VERSION: str = "bloodlet 0.1.0"
+
+pub struct Options {
+    json: bool = false
+    once: bool = false
+    demo: bool = false
+    tui: bool = false
+    gore: bool = true
+    silent: bool = false
+    wsl: bool = false
+    plan: Plan = .Api
+}
+
+const HELP: str = """
+bloodlet: see what your AI coding agents are burning, live.
+
+Usage: bloodlet [options]
+
+  --plan pro|max|ultra  show a subscription's quota instead of dollars (default: api)
+  --json                print a JSON snapshot every 500 ms instead of the dashboard
+  --once                print one JSON snapshot and exit
+  --demo                show a simulated runaway loop; reads none of your logs
+  --no-gore             start without the blood
+  --silent              never ring the bell
+  --tui                 always draw in cells, even inside the Tern terminal
+  --wsl-win             also read the logs of Windows users under /mnt/c/Users
+  -V, --version         print the version
+  -h, --help            print this help
+
+Prices can be changed in ~/.config/bloodlet/pricing.json.
+"""
+
+/// Reads the command line; the error is a message for the user.
+pub fn parse_options(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let value: Option<str> = .None
+        if a.starts_with("--plan=") { value = .Some(a[7..a.len()].clone()); a = "--plan" }
+        match a {
+            "--json" => { o.json = true }
+            "--once" => { o.once = true }
+            "--demo" => { o.demo = true }
+            "--tui" => { o.tui = true }
+            "--no-gore" => { o.gore = false }
+            "--silent" => { o.silent = true }
+            "--wsl-win" => { o.wsl = true }
+            "--plan" => {
+                let name = match value { .Some(v) => v.clone(), .None => if i < args.len() { i += 1; args[i - 1].clone() } else { "" } }
+                match parse_plan(name) { .Some(p) => o.plan = p, .None => return .Err("--plan takes pro, max, ultra or api") }
+            }
+            _ => return .Err("unknown option $a; see bloodlet --help")
+        }
+    }
+    .Ok(o)
+}
+
+/// The built-in prices with the user's own on top. A broken file is reported, not fatal.
+fn load_pricing() -> Pricing needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let p = Pricing.new()
+    let config = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(d) if d.len() > 0 => d.clone()
+        _ => "${std.sys.Env.var("HOME") ?? ""}/.config"
+    }
+    let path = "$config/bloodlet/pricing.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return p, std.Malformed { .. } => "?" }
+    try { p.apply(text)? } catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("bloodlet: $path is not valid pricing JSON; using built-in prices"); return Pricing.new() } }
+    p
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// When today began on the user's clock.
+fn midnight_ms(now_ms: i64) -> i64 needs { std.sys.Clock } {
+    let zone_s = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ms * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
+    let local = now_ms + zone_s * 1000
+    local - local % DAY_MS - zone_s * 1000
+}
+
+/// What a plan needs to look back over: its longest window.
+fn window_ms(plan: Plan) -> i64 { if plan is .Api { DAY_MS } else { WEEK_MS } }
+
+fn print_out(text: str) -> u8 needs { std.sys.Stdio } { try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0 } catch { std.sys.IoError { .. } => 1 } }
+
+const JSON_EVERY_MS: i64 = 500
+
+/// Plays the demo as snapshots, one every half second for fifteen seconds.
+fn run_demo_json(o: Options) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let base = wall_ms()
+    let e = Engine.new(Pricing.new(), base)
+    let d = Demo.new(base)
+    let out = std.bytes.Bytes.with_capacity(16_384)
+    let at: i64 = 0
+    while at <= DEMO_MS {
+        d.play(mut e, at)
+        out.clear()
+        render_json(e, o.plan, 0, false, true, mut out)
+        let open = try { std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+        if !open || o.once { return 0 }
+        at += JSON_EVERY_MS
+        let wait = base + at - wall_ms()
+        if wait > 0 && at <= DEMO_MS { std.sys.Clock.sleep(std.time.millis(wait)) }
+    }
+    0
+}
+
+/// Prints snapshots until the reader goes away; one, after everything is read, for `once`.
+fn run_json(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let e = Engine.new(load_pricing(), wall_ms())
+    let c = Collector.new(find_places(o.wsl), window_ms(o.plan))
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let now = wall_ms()
+        e.advance(now)
+        let more = c.pump(mut e, now, if o.once { 60_000_000_000 } else { 200_000_000 })
+        e.advance(wall_ms())
+        if !(o.once && more) {
+            out.clear()
+            render_json(e, o.plan, midnight_ms(e.now_ms), more, false, mut out)
+            let open = try { std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+            if !open || o.once { return 0 }
+        }
+        let wait = JSON_EVERY_MS - (wall_ms() - now)
+        if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait)) }
+    }
+}
+
+fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if o.json || o.once { return if o.demo { run_demo_json(o) } else { run_json(o) } }
+    let now = wall_ms()
+    let a = if o.demo { App.new(o, Pricing.new(), Feed.demo(now), now) } else { App.new(o, load_pricing(), Feed.live(Collector.new(find_places(o.wsl), window_ms(o.plan))), now) }
+    if !o.tui && std.sys.Stdio.is_tty(1) { if run_native(o, mut a) is .Some(code) { return code } }
+    run_tui(o, a)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if args.any({ a => a == "--help" || a == "-h" }) { return print_out(HELP) }
+        if args.any({ a => a == "--version" || a == "-V" }) { return print_out("$VERSION\n") }
+        match parse_options(args) {
+            .Ok(o) => run(o)
+            .Err(why) => { std.sys.Stdio.eprintln("bloodlet: $why"); 2 }
+        }
+    }
+}

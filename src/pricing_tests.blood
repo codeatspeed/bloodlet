@@ -1,0 +1,101 @@
+namespace bloodlet
+
+priv const T0: i64 = 1_798_000_000_000
+
+priv fn close_to(a: f64, b: f64) -> bool { a - b < 0.0000005 && b - a < 0.0000005 }
+
+priv fn bill(model: str, input: u64, output: u64, read: u64, write: u64, hour: u64) -> AgentEvent {
+    AgentEvent { kind: .Turn, session_id: "s", agent: .Claude, model: model.clone(), timestamp_ms: T0, tokens_in: input, tokens_out: output, cache_read: read, cache_write: write, cache_write_1h: hour }
+}
+
+test "API mode: list prices reproduce the costs Claude Code reported for the same tokens" {
+    let p = Pricing.new()
+    assert close_to(p.cost(bill("claude-haiku-5-5", 2, 4, 22_780, 8_968, 8_968)), 0.0020236)
+    assert close_to(p.cost(bill("claude-opus-5-5", 1_420, 12_668, 1_349_488, 48_179, 48_179)), 0.9143696)
+    assert close_to(p.cost(bill("claude-opus-5-6", 1_915, 150_430, 17_937_342, 598_630, 598_630)), 11.3927684)
+}
+
+test "the five-minute cache costs less to write than the one-hour cache" {
+    let p = Pricing.new()
+    assert close_to(p.cost(bill("claude-opus-5-6", 0, 0, 0, 1_000_000, 0)), 5.0)
+    assert close_to(p.cost(bill("claude-opus-5-6", 0, 0, 0, 1_000_000, 1_000_000)), 8.0)
+}
+
+test "a dated, prefixed or upper-case model finds its family, and the longest name wins" {
+    let p = Pricing.new()
+    for m in ["claude-opus-5-6-20261101", "us.anthropic.claude-opus-5-6-v1:0", "anthropic/claude-opus-5-6", "Claude-Opus-5-6"] {
+        let .Some(i) = p.find(m) else { assert false; return }
+        assert p.rows[i].prefix == "claude-opus-5-6"
+    }
+    let .Some(mini) = p.find("gpt-5.4-mini") else { assert false; return }
+    assert p.rows[mini].prefix == "gpt-5.4-mini"
+    assert p.find("someone-elses-model") is .None
+    assert p.find("gpt-5.4-free") is .None
+}
+
+test "long prompts and fast mode cost more" {
+    let p = Pricing.new()
+    let short = AgentEvent { prompt_tokens: 100_000, ..bill("gpt-6.3-astra", 100_000, 1_000, 0, 0, 0) }
+    let long = AgentEvent { prompt_tokens: 300_000, ..short.clone() }
+    assert close_to(p.cost(short), 0.84)
+    assert close_to(p.cost(long), 1.66)
+    assert close_to(p.cost(AgentEvent { fast: true, ..short.clone() }), 1.68)
+}
+
+test "a cost the agent reports itself is taken as it is" {
+    assert close_to(Pricing.new().cost(AgentEvent { reported_cost: 0.25, ..bill("claude-opus-5-6", 1, 1, 0, 0, 0) }), 0.25)
+}
+
+test "pricing.json overrides a model and a plan, and leaves the rest" {
+    let p = Pricing.new()
+    p.apply("{\"models\":{\"claude-opus-5-6\":{\"input\":1,\"output\":2},\"my-model\":{\"input\":3,\"output\":4}},\"plans\":{\"max\":{\"five_hour_usd\":7}}}")?
+    assert close_to(p.cost(bill("claude-opus-5-6", 1_000_000, 1_000_000, 0, 0, 0)), 3.0)
+    assert close_to(p.cost(bill("my-model", 1_000_000, 0, 0, 0, 0)), 3.0)
+    assert close_to(p.cost(bill("claude-haiku-4-5", 1_000_000, 0, 0, 0, 0)), 1.0)
+    assert p.allowance(.Max).five_hour == 7.0
+    assert p.allowance(.Max).week == 400.0
+}
+
+priv fn spend(at_ms: i64, millions: u64) -> AgentEvent { AgentEvent { timestamp_ms: at_ms, ..bill("claude-opus-5-6", millions * 1_000_000, 0, 0, 0, 0) } }
+
+test "plan mode: the same spend fills a five-hour and a seven-day window" {
+    let e = Engine.new(Pricing.new(), T0)
+    // $4 an hour ago, $8 six hours ago, $12 eight days ago.
+    e.apply(spend(T0 - 3_600_000, 1))
+    e.apply(spend(T0 - 6 * 3_600_000, 2))
+    e.apply(spend(T0 - 8 * DAY_MS, 3))
+    let q = e.quota(.Max, .Claude)
+    assert close_to(q.five.usd, 4.0)
+    assert close_to(q.five.pct, 8.0)
+    assert close_to(q.week.usd, 12.0)
+    assert close_to(q.week.pct, 3.0)
+    assert !q.five.reported
+    // A smaller plan burns faster on the same dollars; API mode still knows the dollars.
+    assert close_to(e.quota(.Pro, .Claude).five.pct, 40.0)
+    assert close_to(e.sessions[0].cost, 24.0)
+}
+
+test "plan mode: the provider's own percentage wins, plus what was spent since" {
+    let e = Engine.new(Pricing.new(), T0)
+    let hour: i64 = 3_600_000
+    e.apply(spend(T0 - 2 * hour, 10))
+    // $40 went by as the provider counted 50%, so one percent is worth 80 cents.
+    e.report_quota(QuotaReport { agent: .Claude, five_hour_pct: 50.0, five_hour_resets_ms: T0 + hour, week_pct: 20.0, week_resets_ms: T0 + DAY_MS, at_ms: T0 - hour })
+    assert close_to(e.quota(.Max, .Claude).five.pct, 50.0)
+    e.apply(spend(T0 - hour / 2, 2))
+    let q = e.quota(.Max, .Claude)
+    assert q.five.reported
+    assert close_to(q.five.pct, 60.0)
+    // Once the window empties, only spending after that counts.
+    e.advance(T0 + hour + 60_000)
+    assert close_to(e.quota(.Max, .Claude).five.pct, 0.0)
+}
+
+test "Claude's cached plan usage is read from its settings" {
+    let r = claude_quota("{\"other\":1,\"cachedUsageUtilization\":{\"fetchedAtMs\":5,\"utilization\":{\"five_hour\":{\"utilization\":27,\"utilization_precise\":26.4,\"resets_at\":\"2026-12-24T16:20:00+00:00\"},\"seven_day\":null}}}")?
+    let .Some(q) = r else { assert false; return }
+    assert q.five_hour_pct == 26.4
+    assert q.five_hour_resets_ms == 1_798_129_200_000
+    assert q.week_pct < 0.0
+    assert claude_quota("{}")? is .None
+}

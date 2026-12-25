@@ -1,0 +1,86 @@
+/// What the line-by-line adapters share: the memory they keep per log file, and the small
+/// readings every format needs.
+namespace bloodlet
+
+/// What reading one log file has told us so far.
+pub struct Stream {
+    /// The file's path, hashed: it tells copies of a conversation apart.
+    file: u64
+    session: str = ""
+    lane: u64 = 0
+    project: str = ""
+    model: str = ""
+    /// Codex: the running total last seen, so a repeated notice isn't billed twice.
+    last_total: u64 = 0
+    /// Codex: this thread's own header was read. Headers after it belong to its parents.
+    header: bool = false
+    /// Antigravity: the last step read, and tool calls still waiting for the step that answers them.
+    last_step: i64 = -1
+    waiting: Vec<u64> = []
+}
+
+priv const RESULT_HEAD: u64 = 600
+
+/// Text and size of a tool's answer: a string, or a list of blocks with `text` in them.
+pub struct Answer { text: str, bytes: u64 }
+
+/// Reads an answer. `text` holds only its beginning, enough to tell what went wrong.
+pub fn read_answer(c: std.json.Cursor) -> Answer fails { std.json.Bad } {
+    let k = c.kind()?
+    if k is .Str {
+        let raw = c.as_str_raw()?
+        return Answer { text: head_text(raw), bytes: raw.len() }
+    }
+    let out = Answer { text: "", bytes: 0 }
+    if k is .Array {
+        let each = c
+        while each.next_elem()? is .Some(b) {
+            if !(b.kind()? is .Object) { continue }
+            if b.opt_str_raw("text")? is .Some(raw) {
+                out.bytes += raw.len()
+                if out.text.len() < RESULT_HEAD { out.text.push(head_text(raw)); out.text.push("\n") }
+            } else {
+                // An image is some fifteen hundred tokens whatever its file weighs.
+                out.bytes += 6000
+            }
+        }
+        return out
+    }
+    let raw = c.raw()?
+    Answer { text: head_text(raw), bytes: raw.len() }
+}
+
+/// The start of a JSON string's inside, its escapes undone.
+pub fn head_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(RESULT_HEAD)
+    let i: u64 = 0
+    while i < raw.len() && out.len() < RESULT_HEAD {
+        let c = raw[i]
+        i += 1
+        if c != '\\' || i >= raw.len() { out.push_byte(c); continue }
+        let e = raw[i]
+        i += 1
+        match e {
+            'n' | 'r' | 't' => out.push_byte(if e == 'n' { '\n' } else { ' ' })
+            // Mostly terminal colour codes; a space reads better than half an escape.
+            'u' => { i = std.num.min(i + 4, raw.len()); out.push_byte(' ') }
+            _ => out.push_byte(e)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The number after the first `mark` in `text`, if one follows it.
+pub fn number_after(text: str, mark: str) -> Option<i64> {
+    let b: [u8] = text
+    let at = std.bytes.find(b, 0, b.len(), mark)
+    if at >= b.len() { return .None }
+    let i = at + mark.len()
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    let minus = i < b.len() && b[i] == '-'
+    if minus { i += 1 }
+    let n: i64 = 0
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && digits < 12 { n = n * 10 + (b[i] - '0').to_i64(); i += 1; digits += 1 }
+    if digits == 0 { .None } else { .Some(if minus { -n } else { n }) }
+}

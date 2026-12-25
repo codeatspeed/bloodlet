@@ -1,0 +1,109 @@
+/// Claude Code: one JSON line per record in `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`, and
+/// one more file per subagent below `<uuid>/subagents/`.
+namespace bloodlet
+
+/// The usage already billed for one message id. Claude Code writes a line per content block, each
+/// repeating the whole message's usage, and copies old lines into resumed and forked sessions.
+@derive(Copy)
+pub struct Billed { file: u64, input: u64, output: u64, cache_read: u64, cache_write: u64, cache_write_1h: u64 }
+
+pub fn claude_line(mut seen: Map<u64, Billed>, mut st: Stream, line: [u8], mut sink: Sink) {
+    // Only answers and billed turns matter. Most of a transcript is neither: skip it unparsed.
+    let answers = has(line, "\"tool_result\"")
+    if !answers && !has(line, "\"usage\"") { return }
+    try { claude_record(mut seen, mut st, std.json.Cursor.new(line), mut sink)? } catch { std.json.Bad { .. } => () }
+}
+
+priv fn claude_record(mut seen: Map<u64, Billed>, mut st: Stream, root: std.json.Cursor, mut sink: Sink) fails { std.json.Bad } {
+    let kind = ""
+    let at_ms: i64 = 0
+    let session = ""
+    let c = root
+    while c.next_field()? is .Some(f) {
+        let k = std.text.from_utf8_lossy(f.key_raw)
+        match k {
+            "type" => { kind = f.value.as_str()? }
+            "timestamp" => { at_ms = parse_ms(f.value.as_str()?) }
+            "sessionId" => { session = f.value.as_str()? }
+            "cwd" => { if st.project.len() == 0 { st.project = basename(f.value.as_str()?) } }
+            _ => ()
+        }
+    }
+    let .Some(m) = root.opt_field("message")? else { return }
+    if st.session.len() == 0 { st.session = move session }
+    if kind == "assistant" { claude_turn(mut seen, mut st, m, at_ms, mut sink)? }
+    else if kind == "user" { claude_answers(st, m, at_ms, mut sink)? }
+}
+
+priv fn claude_turn(mut seen: Map<u64, Billed>, mut st: Stream, m: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    let model = m.str_or("model", "")?
+    // Notices Claude Code writes in the model's name cost nothing.
+    if model.starts_with("<") { return }
+    let .Some(id) = m.opt_str_raw("id")? else { return }
+    let key = hash_bytes(id)
+    let fresh = AgentEvent { kind: .Turn, session_id: st.session.clone(), lane: st.lane, agent: .Claude, project: st.project.clone(), model: model.clone(), timestamp_ms: at_ms }
+    st.model = move model
+    let mine = true
+    if m.opt_field("usage")? is .Some(u) {
+        let hour: u64 = 0
+        if u.opt_field("cache_creation")? is .Some(cc) { if cc.kind()? is .Object { hour = cc.u64_or("ephemeral_1h_input_tokens", 0)? } }
+        let now = Billed {
+            file: st.file, input: u.u64_or("input_tokens", 0)?, output: u.u64_or("output_tokens", 0)?
+            cache_read: u.u64_or("cache_read_input_tokens", 0)?, cache_write: u.u64_or("cache_creation_input_tokens", 0)?, cache_write_1h: hour
+        }
+        let was = seen.get_cloned(key)
+        let old = was ?? Billed { file: st.file, input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0 }
+        mine = old.file == st.file
+        let most = Billed {
+            file: old.file, input: std.num.max(old.input, now.input), output: std.num.max(old.output, now.output)
+            cache_read: std.num.max(old.cache_read, now.cache_read), cache_write: std.num.max(old.cache_write, now.cache_write)
+            cache_write_1h: std.num.max(old.cache_write_1h, now.cache_write_1h)
+        }
+        let grew = most.input > old.input || most.output > old.output || most.cache_read > old.cache_read || most.cache_write > old.cache_write
+        if was is .None || (mine && grew) {
+            seen.insert(key, most)
+            sink.events.push(AgentEvent {
+                kind: if was is .None { .Turn } else { .TurnMore }
+                tokens_in: most.input - old.input, tokens_out: most.output - old.output
+                cache_read: most.cache_read - old.cache_read, cache_write: most.cache_write - old.cache_write
+                cache_write_1h: most.cache_write_1h - old.cache_write_1h
+                prompt_tokens: most.input + most.cache_read + most.cache_write
+                fast: (u.opt_str("speed")? ?? "") == "fast"
+                ..fresh.clone()
+            })
+        }
+    }
+    // Calls copied from another file were counted there.
+    if !mine { return }
+    let .Some(content) = m.opt_field("content")? else { return }
+    if !(content.kind()? is .Array) { return }
+    let each = content
+    while each.next_elem()? is .Some(b) {
+        if (b.opt_str("type")? ?? "") != "tool_use" { continue }
+        let name = b.str_or("name", "tool")?
+        let call_id = hash_bytes(b.opt_str_raw("id")? ?? [])
+        let e = AgentEvent { kind: .Call, tool_name: name.clone(), call_id, ..fresh.clone() }
+        if b.opt_field("input")? is .Some(input) { e.tool_input_hash = call_hash(name, input); e.tool_target = call_target(input) }
+        sink.events.push(move e)
+    }
+}
+
+priv fn claude_answers(st: Stream, m: std.json.Cursor, at_ms: i64, mut sink: Sink) fails { std.json.Bad } {
+    let .Some(content) = m.opt_field("content")? else { return }
+    if !(content.kind()? is .Array) { return }
+    let each = content
+    while each.next_elem()? is .Some(b) {
+        if (b.opt_str("type")? ?? "") != "tool_result" { continue }
+        let failed = b.bool_or("is_error", false)?
+        let e = AgentEvent {
+            kind: .Result, session_id: st.session.clone(), lane: st.lane, agent: .Claude, timestamp_ms: at_ms
+            call_id: hash_bytes(b.opt_str_raw("tool_use_id")? ?? []), is_error: failed
+        }
+        if b.opt_field("content")? is .Some(body) {
+            let a = read_answer(body)?
+            e.result_tokens = estimate_tokens(a.bytes)
+            if failed { e.error_sig = error_signature(a.text) }
+        }
+        sink.events.push(move e)
+    }
+}

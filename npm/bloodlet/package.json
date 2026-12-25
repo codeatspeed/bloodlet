@@ -1,0 +1,29 @@
+{
+  "name": "bloodlet",
+  "version": "0.1.0",
+  "description": "See what your AI coding agents are burning, live: a read-only, zero-proxy terminal monitor.",
+  "bin": {
+    "bloodlet": "bin/bloodlet.js"
+  },
+  "files": [
+    "bin/bloodlet.js"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "tokens",
+    "cost",
+    "tui",
+    "cli"
+  ],
+  "optionalDependencies": {
+    "@bloodlet/linux-x64": "0.1.0",
+    "@bloodlet/darwin-arm64": "0.1.0",
+    "@bloodlet/darwin-x64": "0.1.0"
+  }
+}

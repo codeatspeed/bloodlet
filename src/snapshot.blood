@@ -1,0 +1,170 @@
+/// The machine-readable view: one JSON object per line, the same figures the screen shows.
+namespace bloodlet
+
+@derive(Copy, Eq)
+pub enum SortKey { Burn, Total, Cache, Turns, Recent }
+
+pub fn SortKey.next(k: SortKey) -> SortKey { match k { .Burn => .Total, .Total => .Cache, .Cache => .Turns, .Turns => .Recent, .Recent => .Burn } }
+
+pub fn SortKey.label(k: SortKey) -> str { match k { .Burn => "burn", .Total => "total", .Cache => "cache", .Turns => "turns", .Recent => "recent" } }
+
+priv fn rank(s: Session, sort: SortKey, now_ms: i64) -> f64 {
+    match sort {
+        .Burn => s.burn(now_ms)
+        .Total => s.cost
+        .Cache => s.cache_ratio()
+        .Turns => s.turns.to_f64()
+        .Recent => s.last_ms.to_f64()
+    }
+}
+
+/// The sessions of the last day, as indexes into `e.sessions`, the highest `sort` first and the
+/// latest first among equals.
+pub fn Engine.visible(e: Engine, sort: SortKey) -> Vec<u64> {
+    let keys: Vec<(f64, i64, u64)> = []
+    for i in 0..e.sessions.len() {
+        let s = e.sessions[i]
+        if s.last_ms < e.now_ms - DAY_MS || (s.turns == 0 && s.feed.len() == 0) { continue }
+        keys.push((rank(s, sort, e.now_ms), s.last_ms, i))
+    }
+    keys.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { b.1.cmp(a.1) } }
+    [k.2 for k in keys]
+}
+
+priv fn put_num(mut o: std.bytes.Bytes, key: str, v: f64, decimals: u64) {
+    o.push_byte('"')
+    o.push_str(key)
+    o.push_str("\":")
+    o.push_str(std.text.fmt_f64_fixed(v, decimals))
+}
+
+priv fn put_int(mut o: std.bytes.Bytes, key: str, v: i64) {
+    o.push_byte('"')
+    o.push_str(key)
+    o.push_str("\":")
+    o.push_i64(v)
+}
+
+priv fn put_text(mut o: std.bytes.Bytes, key: str, v: str) {
+    o.push_byte('"')
+    o.push_str(key)
+    o.push_str("\":")
+    std.json.push_str(mut o, v)
+}
+
+priv fn put_gauge(mut o: std.bytes.Bytes, key: str, g: Gauge) {
+    o.push_byte('"')
+    o.push_str(key)
+    o.push_str("\":{")
+    put_num(mut o, "used_pct", g.pct, 2)
+    o.push_byte(',')
+    put_num(mut o, "used_usd_eq", g.usd, 4)
+    o.push_str(",\"resets_at_ms\":")
+    if g.resets_ms > 0 { o.push_i64(g.resets_ms) } else { o.push_str("null") }
+    o.push_str(if g.reported { ",\"source\":\"provider\"}" } else { ",\"source\":\"estimate\"}" })
+}
+
+priv fn put_alarm(mut o: std.bytes.Bytes, a: Alarm, usd_per_pct: Option<f64>) {
+    o.push_byte('{')
+    put_text(mut o, "kind", a.kind.code())
+    o.push_byte(',')
+    put_int(mut o, "since_ms", a.since_ms)
+    o.push_byte(',')
+    put_int(mut o, "hits", a.hits.to_i64())
+    o.push_byte(',')
+    put_num(mut o, "wasted_usd", a.wasted, 6)
+    if usd_per_pct is .Some(each) { o.push_byte(','); put_num(mut o, "wasted_quota_pct", a.wasted / each, 3) }
+    o.push_byte(',')
+    put_text(mut o, "detail", a.detail)
+    o.push_byte('}')
+}
+
+/// The session's live alarms, comma separated. Answers how many.
+priv fn put_alarms(mut o: std.bytes.Bytes, s: Session, now_ms: i64, usd_per_pct: Option<f64>) -> u64 {
+    if s.alert(now_ms) is .None { return 0 }
+    let n: u64 = 0
+    for l in s.lanes {
+        let .Some(a) = l.alarm else { continue }
+        if n > 0 { o.push_byte(',') }
+        n += 1
+        put_alarm(mut o, a, usd_per_pct)
+    }
+    if s.bleed is .Some(b) { if n > 0 { o.push_byte(',') }; n += 1; put_alarm(mut o, b, usd_per_pct) }
+    n
+}
+
+/// Appends one snapshot and its newline.
+pub fn render_json(e: Engine, plan: Plan, midnight_ms: i64, loading: bool, demo: bool, mut o: std.bytes.Bytes) {
+    let t = e.totals(midnight_ms)
+    let q = e.tightest(plan)
+    let each: Option<f64> = if plan is .Api { .None } else { .Some(q.five.usd_per_pct) }
+    o.push_str("{\"schema\":1,")
+    put_int(mut o, "ts_ms", e.now_ms)
+    o.push_byte(',')
+    put_text(mut o, "plan", plan.label())
+    o.push_str(if loading { ",\"loading\":true" } else { ",\"loading\":false" })
+    o.push_str(if demo { ",\"demo\":true" } else { ",\"demo\":false" })
+    o.push_str(",\"totals\":{")
+    put_num(mut o, "today_usd", t.today, 6)
+    o.push_byte(',')
+    put_num(mut o, "burn_usd_per_min", t.burn, 6)
+    o.push_byte(',')
+    put_num(mut o, "cache_hit_pct", t.cache * 100.0, 2)
+    o.push_byte(',')
+    put_int(mut o, "active_sessions", t.active.to_i64())
+    o.push_byte(',')
+    put_int(mut o, "alerts", t.alerts.to_i64())
+    o.push_byte(',')
+    put_num(mut o, "wasted_usd", t.wasted, 6)
+    o.push_str("},\"quota\":")
+    if plan is .Api { o.push_str("null") } else {
+        o.push_byte('{')
+        put_text(mut o, "agent", q.agent.label())
+        o.push_byte(',')
+        put_gauge(mut o, "five_hour", q.five)
+        o.push_byte(',')
+        put_gauge(mut o, "seven_day", q.week)
+        o.push_byte('}')
+    }
+    o.push_str(",\"sessions\":[")
+    let first = true
+    for i in e.visible(.Burn) {
+        let s = e.sessions[i]
+        if !first { o.push_byte(',') }
+        first = false
+        o.push_byte('{')
+        put_text(mut o, "id", s.id)
+        o.push_byte(',')
+        put_text(mut o, "agent", s.agent.label())
+        o.push_byte(',')
+        put_text(mut o, "project", s.project)
+        o.push_byte(',')
+        put_text(mut o, "model", s.model)
+        o.push_byte(',')
+        put_text(mut o, "status", s.status_label(e.now_ms))
+        o.push_byte(',')
+        put_int(mut o, "turns", s.turns.to_i64())
+        o.push_str(",\"tokens\":{")
+        put_int(mut o, "input", s.tokens_in.to_i64())
+        o.push_byte(',')
+        put_int(mut o, "output", s.tokens_out.to_i64())
+        o.push_byte(',')
+        put_int(mut o, "cache_read", s.cache_read.to_i64())
+        o.push_byte(',')
+        put_int(mut o, "cache_write", s.cache_write.to_i64())
+        o.push_byte(',')
+        put_int(mut o, "tool_results_est", s.tool_tokens.to_i64())
+        o.push_str("},")
+        put_num(mut o, "cache_hit_pct", s.cache_ratio() * 100.0, 2)
+        o.push_byte(',')
+        put_num(mut o, "burn_usd_per_min", s.burn(e.now_ms), 6)
+        o.push_byte(',')
+        put_num(mut o, "total_usd", s.cost, 6)
+        o.push_str(if s.unpriced { ",\"price\":\"unknown\"," } else if s.guessed { ",\"price\":\"guessed\"," } else { ",\"price\":\"list\"," })
+        put_int(mut o, "last_activity_ms", s.last_ms)
+        o.push_str(",\"alerts\":[")
+        put_alarms(mut o, s, e.now_ms, each)
+        o.push_str("]}")
+    }
+    o.push_str("]}\n")
+}

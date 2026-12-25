@@ -1,0 +1,109 @@
+/// `--demo`: four made-up sessions played through the real engine at twelve times the speed of
+/// life, so a minute of spending passes in five seconds. OpenCode starts out sipping at four cents
+/// a minute; by the fifth second it has failed the same command three times and burns $1.85.
+/// Every run is the same.
+namespace bloodlet
+
+pub const DEMO_MS: i64 = 15_000
+priv const SPEED: i64 = 12
+/// How much of the past the demo invents, in simulated seconds.
+priv const PAST_S: i64 = 4_800
+
+pub struct Demo {
+    /// The moment the demo opened, on the user's clock. Simulated time counts from here.
+    base_ms: i64
+    /// The last simulated second already played.
+    played_s: i64
+    calls: u64 = 0
+}
+
+pub fn Demo.new(base_ms: i64) -> Demo { Demo { base_ms, played_s: -PAST_S } }
+
+/// The simulated time `real_ms` after the start.
+pub fn Demo.time_at(d: Demo, real_ms: i64) -> i64 { d.base_ms + real_ms * SPEED }
+
+/// Plays everything up to `real_ms` after the start.
+pub fn Demo.play(mut d: Demo, mut e: Engine, real_ms: i64) {
+    let to = real_ms * SPEED / 1000
+    while d.played_s < to {
+        d.played_s += 1
+        let s = d.played_s
+        claude_second(mut d, mut e, s)
+        opencode_second(mut d, mut e, s)
+        codex_second(mut d, mut e, s)
+        antigravity_second(mut d, mut e, s)
+    }
+    e.advance(d.time_at(real_ms))
+}
+
+priv fn demo_event(d: Demo, s: i64, agent: Agent, id: str, project: str, model: str) -> AgentEvent {
+    AgentEvent { kind: .Turn, session_id: id.clone(), agent, project: project.clone(), model: model.clone(), timestamp_ms: d.base_ms + s * 1000 }
+}
+
+/// A turn, one call it makes, and the call's answer.
+priv fn exchange(mut d: Demo, mut e: Engine, t: AgentEvent, tool: str, target: str, input: u64, tokens: u64, error: str) {
+    e.advance(std.num.max(e.now_ms, t.timestamp_ms))
+    e.apply(t)
+    d.calls += 1
+    let call = AgentEvent { kind: .Call, tool_name: tool.clone(), tool_target: target.clone(), tool_input_hash: input, call_id: d.calls, ..t.clone() }
+    e.apply(call)
+    e.apply(AgentEvent { kind: .Result, is_error: error.len() > 0, error_sig: error.clone(), result_tokens: tokens, ..call.clone() })
+}
+
+priv const CLAUDE_STEPS: [(str, str); 6] = [
+    ("Read", "src/checkout/cart.ts"), ("Grep", "applyDiscount"), ("Edit", "src/checkout/cart.ts"),
+    ("Bash", "pnpm test cart"), ("Read", "src/checkout/tax.ts"), ("Edit", "src/checkout/tax.ts"),
+]
+priv const CODEX_STEPS: [(str, str); 4] = [
+    ("exec", "cargo check"), ("apply_patch", "src/router.rs"), ("exec", "cargo test router"), ("exec", "rg 'fn route' src"),
+]
+priv const GEMINI_STEPS: [(str, str); 4] = [
+    ("view_file", "docs/api.md"), ("grep_search", "deprecated"), ("write_to_file", "docs/migration.md"), ("run_command", "mkdocs build"),
+]
+
+priv fn step_of(steps: [(str, str)], s: i64, every: i64) -> u64 { (((s + PAST_S) / every) % steps.len.to_i64()).to_u64() }
+
+priv fn claude_second(mut d: Demo, mut e: Engine, s: i64) {
+    if (s + PAST_S) % 20 != 7 { return }
+    let k = step_of(CLAUDE_STEPS, s, 20)
+    let t = AgentEvent { tokens_in: 12, cache_read: 118_000, cache_write: 1_450, cache_write_1h: 1_450, tokens_out: 260, ..demo_event(d, s, .Claude, "demo-claude", "storefront", "claude-opus-5-6") }
+    exchange(mut d, mut e, t, CLAUDE_STEPS[k].0, CLAUDE_STEPS[k].1, d.calls, 900 + k * 310, "")
+}
+
+priv fn codex_second(mut d: Demo, mut e: Engine, s: i64) {
+    if s < -2_900 || (s + PAST_S) % 30 != 11 { return }
+    let k = step_of(CODEX_STEPS, s, 30)
+    let t = AgentEvent { tokens_in: 1_100, cache_read: 74_000, cache_write: 900, tokens_out: 210, ..demo_event(d, s, .Codex, "demo-codex", "edge-router", "gpt-6.2-sol") }
+    exchange(mut d, mut e, t, CODEX_STEPS[k].0, CODEX_STEPS[k].1, d.calls, 400 + k * 520, "")
+}
+
+priv fn antigravity_second(mut d: Demo, mut e: Engine, s: i64) {
+    if s < -1_700 || (s + PAST_S) % 40 != 23 { return }
+    let k = step_of(GEMINI_STEPS, s, 40)
+    let t = AgentEvent { tokens_in: 2_600, cache_read: 31_000, tokens_out: 340, ..demo_event(d, s, .Antigravity, "demo-antigravity", "docs-site", "gemini-4-neon-high") }
+    exchange(mut d, mut e, t, GEMINI_STEPS[k].0, GEMINI_STEPS[k].1, d.calls, 700 + k * 260, "")
+}
+
+/// Twelve turns a simulated minute, once it gets going: $1.85 between them.
+priv const RAMP_EVERY: i64 = 5
+priv const RAMP_TURN_USD: f64 = 0.15416666666666667
+
+priv fn opencode_second(mut d: Demo, mut e: Engine, s: i64) {
+    if s < -2_100 { return }
+    let t = demo_event(d, s, .OpenCode, "demo-opencode", "payments-api", "claude-opus-5")
+    if s <= 0 {
+        if s % 15 != 0 { return }
+        let k = ((s + PAST_S) / 15 % 3).to_u64()
+        let calm = AgentEvent { tokens_in: 40, cache_read: 14_000, cache_write: 160, tokens_out: 75, reported_cost: 0.01, ..t.clone() }
+        exchange(mut d, mut e, calm, if k == 0 { "read" } else if k == 1 { "grep" } else { "edit" }, if k == 1 { "retryPolicy" } else { "src/webhooks/retry.ts" }, d.calls, 380, "")
+        return
+    }
+    if s % RAMP_EVERY != 0 { return }
+    let hot = AgentEvent { tokens_in: 5_200, cache_read: 151_000, cache_write: 2_400, tokens_out: 1_500, reported_cost: RAMP_TURN_USD, ..t.clone() }
+    // The same test, with the same input, fails for the third time as second 60 goes by.
+    if s >= 60 - 2 * RAMP_EVERY {
+        exchange(mut d, mut e, hot, "bash", "npm test -- webhooks/retry", 1, 2_300, "FAIL webhooks/retry.test.ts: expected 3 retries, received 0")
+    } else {
+        exchange(mut d, mut e, hot, if s % 2 == 0 { "read" } else { "grep" }, if s % 2 == 0 { "src/webhooks/queue.ts" } else { "backoff" }, d.calls, 1_800, "")
+    }
+}

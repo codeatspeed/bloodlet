@@ -1,0 +1,150 @@
+/// The three loop heuristics. Pure arithmetic over the last few turns: no model is ever asked.
+namespace bloodlet
+
+@derive(Copy, Eq)
+pub enum AlertKind { CacheBleed, Thrash, RepeatFail }
+
+/// The name `--json` uses.
+pub fn AlertKind.code(k: AlertKind) -> str {
+    match k { .CacheBleed => "CACHE_BLEED", .Thrash => "THRASH", .RepeatFail => "REPEAT_FAIL" }
+}
+
+/// What the status column says.
+pub fn AlertKind.badge(k: AlertKind) -> str {
+    match k { .CacheBleed => "CACHE BLEED!", .Thrash => "THRASH!", .RepeatFail => "LOOP!" }
+}
+
+priv fn severity(k: AlertKind) -> u64 { match k { .CacheBleed => 1, .Thrash => 2, .RepeatFail => 3 } }
+
+/// One tool call and, once it has come back, how it went.
+pub struct ToolRec {
+    call_id: u64
+    name: str
+    target: str
+    hash: u64
+    class: ToolClass
+    /// The turn that made the call.
+    turn: u64
+    at_ms: i64
+    done: bool = false
+    is_error: bool = false
+    sig: str = ""
+    sig_hash: u64 = 0
+}
+
+/// One turn's bill.
+@derive(Copy)
+pub struct TurnRec { no: u64, at_ms: i64, cost: f64, input: u64, cache_read: u64 }
+
+pub struct Finding { kind: AlertKind, since_ms: i64, first_turn: u64, hits: u64, detail: str }
+
+/// The sliding window, in turns.
+pub const WINDOW_TURNS: u64 = 10
+pub const REPEAT_HITS: u64 = 3
+pub const REPEAT_TURNS: u64 = 5
+pub const THRASH_CYCLES: u64 = 3
+pub const BLEED_USD: f64 = 0.5
+pub const BLEED_WINDOW_MS: i64 = 120_000
+pub const BLEED_CACHE_RATIO: f64 = 0.2
+/// A session's first requests have nothing cached yet, so one or two dear ones prove nothing.
+pub const BLEED_MIN_TURNS: u64 = 3
+
+priv fn within(turn: u64, now_turn: u64, span: u64) -> bool { turn + span > now_turn }
+
+/// The same call, with the same input, failing three times within five turns. It is over once the
+/// call succeeds, or once five turns pass without another failure.
+pub fn find_repeat_fail(tools: [ToolRec], now_turn: u64) -> Option<Finding> {
+    let i = tools.len()
+    while i > 0 {
+        i -= 1
+        if !within(tools[i].turn, now_turn, REPEAT_TURNS) { break }
+        if !tools[i].done || !tools[i].is_error { continue }
+        // A later success of the same call means the agent got past it.
+        let fixed = false
+        for j in i + 1..tools.len() { if tools[j].hash == tools[i].hash && tools[j].done { fixed = true } }
+        if fixed { continue }
+        let hits: u64 = 1
+        let near: u64 = 1
+        let first = i
+        let j = i
+        while j > 0 {
+            j -= 1
+            if tools[j].hash != tools[i].hash || !tools[j].done { continue }
+            // The chain reaches back as far as the failures stay close to one another.
+            if !tools[j].is_error || !within(tools[j].turn, tools[first].turn, REPEAT_TURNS) { break }
+            first = j
+            hits += 1
+            if within(tools[j].turn, tools[i].turn, REPEAT_TURNS) { near += 1 }
+        }
+        if near >= REPEAT_HITS {
+            return .Some(Finding { kind: .RepeatFail, since_ms: tools[first].at_ms, first_turn: tools[first].turn, hits, detail: "${tools[i].name} ${tools[i].target}: ${tools[i].sig}" })
+        }
+    }
+    .None
+}
+
+/// Editing one file and running one failing command, over and over, with the same error each
+/// time. Looking around between the two doesn't break the cycle; editing another file, a
+/// different error, or the command passing does.
+pub fn find_thrash(tools: [ToolRec], now_turn: u64) -> Option<Finding> {
+    let i = tools.len()
+    let cycles: u64 = 0
+    let failed: Option<u64> = .None
+    let last_fail: Option<u64> = .None
+    let edit: Option<u64> = .None
+    let first: u64 = 0
+    while i > 0 {
+        i -= 1
+        if cycles < THRASH_CYCLES && !within(tools[i].turn, now_turn, WINDOW_TURNS) { break }
+        if tools[i].class is .Look | .Other || !tools[i].done { continue }
+        if tools[i].class is .Shell {
+            if last_fail is .Some(f) {
+                if !tools[i].is_error {
+                    if tools[i].hash == tools[f].hash { break }
+                    continue
+                }
+                if tools[i].sig_hash != tools[f].sig_hash { break }
+                // Two failures with no edit between them are a retry, not a new cycle.
+                if failed is .Some(_) { continue }
+            } else if !tools[i].is_error { return .None }
+            failed = .Some(i)
+            last_fail = .Some(i)
+            continue
+        }
+        // An edit after the newest failure starts a cycle that has not finished.
+        if last_fail is .None { continue }
+        if tools[i].is_error { continue }
+        if edit is .Some(e) { if tools[e].target != tools[i].target { break } }
+        edit = .Some(i)
+        if failed is .Some(_) { cycles += 1; failed = .None }
+        first = i
+    }
+    let .Some(f) = last_fail else { return .None }
+    if cycles < THRASH_CYCLES { return .None }
+    .Some(Finding { kind: .Thrash, since_ms: tools[first].at_ms, first_turn: tools[first].turn, hits: cycles, detail: "${tools[first].name} ${tools[first].target} then ${tools[f].name}: ${tools[f].sig}" })
+}
+
+/// More than fifty cents in two minutes while under a fifth of the prompt came from the cache.
+pub fn find_cache_bleed(turns: [TurnRec], now_ms: i64) -> Option<Finding> {
+    let cost = 0.0
+    let input: u64 = 0
+    let cached: u64 = 0
+    let n: u64 = 0
+    let first: u64 = 0
+    for i in 0..turns.len() {
+        if turns[i].at_ms <= now_ms - BLEED_WINDOW_MS || turns[i].at_ms > now_ms { continue }
+        if n == 0 { first = i }
+        n += 1
+        cost += turns[i].cost
+        input += turns[i].input
+        cached += turns[i].cache_read
+    }
+    if n < BLEED_MIN_TURNS || cost <= BLEED_USD || input == 0 { return .None }
+    let ratio = cached.to_f64() / input.to_f64()
+    if ratio >= BLEED_CACHE_RATIO { return .None }
+    let pct = (ratio * 100.0).to_u64()
+    .Some(Finding { kind: .CacheBleed, since_ms: turns[first].at_ms, first_turn: turns[first].no, hits: n, detail: "$n turns in 2 min read only $pct% of their prompt from cache" })
+}
+
+/// The worse of two findings.
+pub fn worse(a: AlertKind, b: AlertKind) -> AlertKind { if severity(a) >= severity(b) { a } else { b } }
