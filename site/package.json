@@ -1,0 +1,16 @@
+{
+  "name": "bloodlet-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build && node scripts/links.mjs",
+    "preview": "astro preview",
+    "record": "node scripts/record.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "^5.3.1",
+    "@fontsource/commit-mono": "^5.3.1",
+    "astro": "^7.5.3"
+  }
+}

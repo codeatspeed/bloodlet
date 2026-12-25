@@ -1,0 +1,44 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const repo = "https://github.com/codeatspeed/bloodlet";
+---
+<section class="wrap" id="install">
+  <h2>Try it on the demo first</h2>
+  <div class="cols">
+    <div class="how">
+      <h3>Install it</h3>
+      <div class="cell"><pre data-copy tabindex="0" aria-label="Install command"><span class="dim">$</span> curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh</pre></div>
+      <p>It checks the download and puts one file in <code>~/.local/bin</code>, without <code>sudo</code>. <a href={`${repo}/blob/main/site/public/install.sh`}>Read the script</a>, or <a href={`${base}guide/#install`}>build it yourself</a>.</p>
+      <h3>Run it</h3>
+      <div class="cell"><pre data-copy tabindex="0" aria-label="First commands"><span class="dim">$</span> bloodlet --demo
+<span class="dim">$</span> bloodlet
+<span class="dim">$</span> bloodlet --plan max</pre></div>
+      <p>The demo reads none of your logs. The second shows your own sessions in dollars, the third as a share of a subscription.</p>
+      <h3>Or put it in a script</h3>
+      <div class="cell"><pre data-copy tabindex="0" aria-label="Example script"><span class="dim">$</span> bloodlet --once | jq '.totals.wasted_usd'</pre></div>
+      <p><code>--json</code> keeps printing, one line every half second. <a href={`${base}guide/#scripts`}>What’s in it</a></p>
+    </div>
+    <div>
+      <h3>Before you rely on it</h3>
+      <ul>
+        <li><strong>⚠️ Built in pre-alpha Blood.</strong> Experimental, zero-proxy, read-only. Expect rough edges.</li>
+        <li><strong>It tells you, and stops there.</strong> It never pauses or kills an agent.</li>
+        <li><strong>Dollars run a little low.</strong> Claude Code doesn’t log every request it makes. In the session we compared, the real bill was about 5% higher.</li>
+        <li><strong>Quotas are estimates.</strong> Providers don’t publish their limits. When Claude Code or Codex has saved its provider’s own percentage, that is used instead.</li>
+        <li><strong>It sees this machine.</strong> Usage on your other computers isn’t in the logs here.</li>
+        <li><strong>Linux, or macOS 15 and later.</strong> The Mac binaries are cross-compiled and haven’t been tried on a Mac. On Windows, use WSL.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<style>
+  .cols { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 3rem clamp(2rem, 5vw, 5rem); margin-top: 2.4rem; }
+  .cell { margin-top: 0.9rem; }
+  .cell pre { line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .how p { margin: 0.9rem 0 2.2rem; color: var(--soft); }
+  ul { margin: 0.9rem 0 0; padding: 0; list-style: none; }
+  li { padding-block: 0.85rem; border-top: 1px solid var(--line); color: var(--soft); }
+  strong { color: var(--ink); font-weight: 640; }
+  @media (max-width: 54rem) { .cols { grid-template-columns: minmax(0, 1fr); } }
+</style>

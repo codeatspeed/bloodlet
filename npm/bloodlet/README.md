@@ -1,13 +1,13 @@
 # bloodlet
 
-⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.
+*⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.*
 
-See what Claude Code, OpenCode, Codex CLI and Antigravity are burning, live, from the logs they already write.
+See what Claude Code, OpenCode, Codex CLI and Antigravity are burning, live, and catch the one that is
+stuck in a loop. It reads the logs they already write, and nothing leaves your machine.
 
 ```sh
-npm install -g bloodlet
-bloodlet --demo
-bloodlet
+bloodlet --demo      # a simulated runaway loop
+bloodlet             # your own sessions
 ```
 
-Run `bloodlet --help` for the options.
+[Website](https://codeatspeed.github.io/bloodlet/) · [Guide](https://codeatspeed.github.io/bloodlet/guide/) · [Source](https://github.com/codeatspeed/bloodlet)

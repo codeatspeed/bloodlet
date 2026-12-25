@@ -1,0 +1,9 @@
+---
+import Doc from "../layouts/Doc.astro";
+import * as text from "../../../docs/how-it-works.md";
+import { html, sections } from "../scripts/text";
+const parts = sections(await html(text, "docs"));
+---
+<Doc title="How bloodlet works" description="How bloodlet follows the logs of AI coding agents, counts every token once, and tells a loop from work, without a proxy or a model." heading="It only reads" parts={parts}>
+  <Fragment slot="lede">Your agents already write down every turn they take. Bloodlet follows along, adds it up, and knows three signs of trouble.</Fragment>
+</Doc>

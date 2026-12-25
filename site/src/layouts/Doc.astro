@@ -1,0 +1,50 @@
+---
+// The guide and how it works: the red field at the top, and the text of a Markdown file below it.
+import Edge from "../components/Edge.astro";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import Page from "./Page.astro";
+interface Props { title: string; description: string; heading: string; parts: { id: string; title: string; html: string }[] }
+const { title, description, heading, parts } = Astro.props;
+---
+<Page title={title} description={description}>
+  <header>
+    <div class="wrap">
+      <Header />
+      <div class="open"><h1>{heading}</h1><p><slot name="lede" /></p></div>
+    </div>
+    <Edge level={0.3} />
+  </header>
+  <main class="wrap">
+    {parts.map((p) => <section id={p.id}><h2>{p.title}</h2><div set:html={p.html} /></section>)}
+  </main>
+  <Footer />
+</Page>
+
+<script>
+  import "../scripts/copy";
+</script>
+
+<style>
+  header { position: relative; background: var(--red); color: var(--on-red); }
+  .open { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: end; gap: 1.4rem 4vw; padding-block: clamp(2.5rem, 6vw, 5rem) clamp(2rem, 4vw, 3.2rem); }
+  h1 { font-size: clamp(3rem, 8vw, 6.4rem); line-height: 0.9; }
+  .open p { font-size: clamp(1.08rem, 1.5vw, 1.25rem); }
+  main { padding-block: clamp(9rem, 13vw, 11.5rem) 2rem; }
+  section { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 9fr); gap: 1.2rem 4vw; padding-block: 2.4rem 1.6rem; border-top: 1px solid var(--line); }
+  section:first-child { border-top: 0; }
+  h2 { position: sticky; top: 1.8rem; align-self: start; font-size: clamp(1.8rem, 3.2vw, 2.8rem); line-height: 1; }
+  section > div { min-width: 0; }
+  main :global(:is(p, li)) { max-width: 42rem; }
+  main :global(:is(p, ul)) { margin: 0 0 1em; }
+  main :global(ul) { padding-left: 1.15em; }
+  main :global(li) { margin-bottom: 0.45em; }
+  main :global(:not(pre) > code) { padding: 0.1em 0.35em; background: var(--wash); border-radius: 3px; overflow-wrap: anywhere; }
+  main :global(pre) { margin: 0 0 1.4em; padding: 0.95rem 1.15rem; overflow-x: auto; border-radius: 4px; background: var(--cell) !important; font-size: 0.875rem; line-height: 1.7; }
+  main :global(.scroll) { overflow-x: auto; margin: 0 0 1.6em; }
+  main :global(table) { width: 100%; border-collapse: collapse; }
+  main :global(:is(th, td)) { padding: 0.55rem 1.2rem 0.55rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  main :global(th) { color: var(--soft); font-weight: 500; }
+  main :global(td:first-child) { min-width: 7.5rem; }
+  @media (max-width: 54rem) { section, .open { grid-template-columns: minmax(0, 1fr); } h2 { position: static; } }
+</style>

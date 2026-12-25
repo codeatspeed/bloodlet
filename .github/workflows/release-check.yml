@@ -1,0 +1,31 @@
+# Installs a release the way the website says to, on each platform it is built for, and runs the demo.
+name: Release check
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to install, such as v0.1.0. Empty means the latest.
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        env:
+          BLOODLET_VERSION: ${{ inputs.version }}
+        run: |
+          sh site/public/install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run it
+        run: scripts/smoke.sh bloodlet

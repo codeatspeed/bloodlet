@@ -4,7 +4,7 @@
 const { spawn } = require("node:child_process");
 const { chmodSync } = require("node:fs");
 
-const SUPPORTED = ["linux-x64", "darwin-arm64", "darwin-x64"];
+const SUPPORTED = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
 const platform = `${process.platform}-${process.arch}`;
 
 function fail(message) {

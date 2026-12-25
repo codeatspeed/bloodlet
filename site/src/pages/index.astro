@@ -1,0 +1,48 @@
+---
+import Edge from "../components/Edge.astro";
+import Footer from "../components/Footer.astro";
+import Header from "../components/Header.astro";
+import Install from "../components/Install.astro";
+import Reads from "../components/Reads.astro";
+import Replay from "../components/Replay.astro";
+import Signs from "../components/Signs.astro";
+import Page from "../layouts/Page.astro";
+---
+<Page title="bloodlet: see which AI agent is bleeding money" description="A live terminal monitor for Claude Code, OpenCode, Codex CLI and Antigravity. It shows what each session burns and catches the one stuck in a loop. Read-only, no proxy, and nothing leaves your machine.">
+  <header>
+    <div class="wrap">
+      <Header />
+      <div class="open">
+        <h1>See which agent is bleeding money</h1>
+        <div>
+          <p>Bloodlet watches Claude Code, OpenCode, Codex and Antigravity from your terminal. It shows what each session burns, live, and catches the one stuck in a loop.</p>
+          <div class="cell"><pre data-copy tabindex="0" aria-label="Install command">curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh</pre></div>
+        </div>
+      </div>
+      <Replay />
+    </div>
+    <Edge level={0.04} />
+  </header>
+  <main>
+    <Signs />
+    <Reads />
+    <Install />
+  </main>
+  <Footer big />
+</Page>
+
+<script>
+  import "../scripts/copy";
+</script>
+
+<style>
+  header { position: relative; padding-bottom: 1.6rem; background: var(--red); color: var(--on-red); }
+  .open { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 6fr); align-items: end; gap: 1.6rem 4vw; padding-block: clamp(1.4rem, 3vw, 2.6rem) clamp(1.6rem, 3vw, 2.4rem); }
+  h1 { font-size: clamp(2.9rem, 6.4vw, 5.2rem); line-height: 0.92; }
+  .open p { font-size: clamp(1.08rem, 1.5vw, 1.22rem); line-height: 1.45; }
+  .cell { margin-top: 1rem; }
+  .cell pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Room for the blood to run into. */
+  main { padding-top: clamp(7rem, 10vw, 9.5rem); }
+  @media (max-width: 54rem) { .open { grid-template-columns: minmax(0, 1fr); } }
+</style>

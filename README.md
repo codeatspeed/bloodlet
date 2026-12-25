@@ -1,32 +1,46 @@
-# bloodlet
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo.svg" alt="bloodlet" width="420">
+</picture>
+
+*⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.*
 
 See what your AI coding agents are burning, live, and catch the one that is stuck in a loop.
 
-⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.
-
-![The demo: OpenCode bleeding $1.85 a minute in a REPEAT_FAIL loop](assets/demo.png)
-
 Bloodlet follows the logs that Claude Code, OpenCode, Codex CLI and Google Antigravity already write.
 It never sits between an agent and its provider, never writes to an agent's files, and makes no
-network requests.
+network connections.
 
-```sh
-bloodlet --demo      # 15 seconds of a simulated runaway loop; reads none of your logs
-bloodlet             # the real thing, in dollars
-bloodlet --plan max  # the same as a share of a subscription
-```
+![The demo: OpenCode burns $1.85 a minute failing the same test again and again](assets/demo.png)
+
+**[Website](https://codeatspeed.github.io/bloodlet/)** · **[Guide](docs/guide.md)** · **[How it works](docs/how-it-works.md)**
 
 ## Install
 
 ```sh
-npm install -g bloodlet
+curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 ```
 
-Not published yet, and only the Linux x86-64 binary has been built and run so far. To build it from source with [Blood](https://github.com/anomalyco/blood) 0.0.20:
+For Linux (x64 and arm64) and macOS 15 or later. [The script](site/public/install.sh) downloads one file from the
+[latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
+`~/.local/bin`. It is not on npm yet. The macOS binaries are cross-compiled and have not been tried on a Mac.
 
 ```sh
-BLOOD_CPU=generic blood build --release -o bloodlet
+bloodlet --demo      # 15 seconds of a simulated runaway loop; reads none of your logs
+bloodlet             # your own sessions, in dollars
+bloodlet --plan max  # the same as a share of a subscription
 ```
+
+## Alerts
+
+| Alert | Status | Raised when |
+| --- | --- | --- |
+| `REPEAT_FAIL` | `LOOP!` | The same tool call fails 3 times within 5 turns |
+| `THRASH` | `THRASH!` | The agent edits one file and hits the same error, 3 times over, within 10 turns |
+| `CACHE_BLEED` | `CACHE BLEED!` | At least 3 turns cost over $0.50 in 2 minutes with under 20% of the prompt cached |
+
+Each alert says what the loop has cost since it began, and rings the terminal bell once. Bloodlet only tells
+you: stopping the agent is up to you.
 
 ## Options
 
@@ -41,63 +55,34 @@ BLOOD_CPU=generic blood build --release -o bloodlet
 | `--tui` | Always draws in cells, even inside [Tern](https://docs.stencil.so/tern) |
 | `--wsl-win` | Also reads the logs of Windows users under `/mnt/c/Users` |
 
-Keys: `↑` `↓` select a session, `s` sort, `p` plan, `a` alerts, `b` blood, `q` quit.
+The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the numbers.
 
-## What it reads
+## Layout
 
-| Agent | Where |
-| --- | --- |
-| Claude Code | `~/.claude/projects/**/*.jsonl`, subagents included |
-| OpenCode | `~/.local/share/opencode/opencode.db`, opened read-only |
-| Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` |
-| Antigravity | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` |
-
-Agents you don't have are skipped. Only sessions touched in the last 24 hours are read, or 7 days with `--plan`,
-which needs them for the weekly quota.
-
-## Alerts
-
-| Alert | Status | Raised when |
-| --- | --- | --- |
-| `REPEAT_FAIL` | `LOOP!` | The same tool call fails 3 times within 5 turns |
-| `THRASH` | `THRASH!` | The agent edits one file and hits the same error 3 times over, within 10 turns |
-| `CACHE_BLEED` | `CACHE BLEED!` | At least 3 turns cost over $0.50 in 2 minutes with under 20% of the prompt cached |
-
-Each alert shows what the loop has cost since it began, and rings the terminal bell once.
-
-## How far to trust the numbers
-
-- **Dollars** are list prices times the tokens in the logs. Claude Code doesn't log its compaction and
-  background requests, so its real bill is higher: about 5% in the one session compared.
-- **`*` before a cost** means some of it used a model with no known price, which counts as $0.
-- **`~` before a cost** means the model is newer than the price table, so its family's price was used. In
-  plan mode every cost reads `~$14.82 eq`: API-equivalent dollars, not money you were charged.
-- **Quotas are estimates.** Providers don't publish their limits in tokens. When an agent has saved its
-  provider's own percentage on this machine, Bloodlet uses that instead.
-- **Tool Bloat**, the share of the prompt that came from tool output, is estimated from text length.
-
-## Prices
-
-To change a price or a plan's allowance, write `~/.config/bloodlet/pricing.json`. Model prices are in
-dollars per million tokens, and a name also covers every model that starts with it.
-
-```json
-{
-  "models": {
-    "claude-opus-5-6": { "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5 }
-  },
-  "plans": {
-    "max": { "five_hour_usd": 50, "week_usd": 400 }
-  }
-}
-```
+| | |
+|---|---|
+| `src/adapters/` | one file per agent, turning its logs into one kind of event |
+| `src/tail.blood` | finds the logs and follows them |
+| `src/engine.blood`, `src/detector.blood` | sessions, spend over time, and the three alerts |
+| `src/pricing.blood`, `src/quota.blood` | list prices and subscription arithmetic |
+| `src/ui/` | the terminal view, the blood, and native views inside Tern |
+| `src/snapshot.blood`, `src/demo.blood` | the JSON output, and the simulated loop |
 
 ## Development
 
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.20 and clang on `PATH`.
+
 ```sh
+git clone https://github.com/codeatspeed/bloodlet && cd bloodlet
+blood pkg fetch                                        # once, for the libraries it uses
 blood check && blood test
-scripts/build-npm.sh linux-x64   # a static binary in npm/linux-x64/bin
+BLOOD_CPU=generic blood build --release -o bloodlet
+scripts/build-release.sh                               # the binaries for all four platforms
+scripts/package-release.sh dist                        # the archives and checksums of a release
+node --test npm/shim.test.mjs
+cd site && npm ci && npm run dev                       # the website
 ```
 
-The engine in `src/` knows nothing about drawing. The adapters in `src/adapters/` turn logs into one event
-type, and `src/ui/` draws the result in cells or as Tern's native tables and cards.
+## License
+
+[MIT](LICENSE)

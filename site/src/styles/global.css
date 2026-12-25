@@ -1,0 +1,55 @@
+/* One red, in one flat field across the top of every page. Below it, plain paper, or the dark of
+   the terminal at night. */
+:root {
+  --red: #c4122d;
+  --on-red: #fff6f5;
+  --deep: #43030f;
+  --paper: #ffffff;
+  --ink: #17090c;
+  --soft: #66565a;
+  --line: #ddd3d5;
+  --wash: #f6eff0;
+  --blood: #c4122d;
+  --cell: #0a0a0c;
+  --cell-ink: #d9d5d6;
+  --cell-soft: #8f878a;
+  --cell-red: #ff4355;
+  color-scheme: light dark;
+  --wide: 76rem;
+  --pad: clamp(1.1rem, 4vw, 3.5rem);
+  --mono: "Commit Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --red: #b30f28; --paper: #0e0b0c; --ink: #f3ecec; --soft: #aca0a3; --line: #352a2d; --wash: #1a1416; --blood: #ff4355; --cell: #050506; }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--paper); scroll-behavior: smooth; }
+body { margin: 0; color: var(--ink); background: var(--paper); font: 400 1.0625rem/1.55 "Archivo Variable", system-ui, sans-serif; overflow-x: clip; -webkit-font-smoothing: antialiased; }
+h1, h2 { margin: 0; font-weight: 740; font-stretch: 68%; letter-spacing: -0.012em; line-height: 0.96; text-wrap: balance; }
+h2 { font-size: clamp(2.3rem, 5vw, 4rem); }
+h3 { margin: 0; font-size: 1.3rem; font-weight: 660; font-stretch: 88%; line-height: 1.2; }
+p { margin: 0; text-wrap: pretty; }
+a { color: inherit; text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+main a:hover, footer a:hover { color: var(--blood); }
+code, pre, kbd { font-family: var(--mono); font-size: 0.875em; font-variant-ligatures: none; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+::selection { background: var(--ink); color: var(--paper); }
+
+.wrap { width: 100%; max-width: calc(var(--wide) + 2 * var(--pad)); margin-inline: auto; padding-inline: var(--pad); }
+section.wrap { padding-block: clamp(3.2rem, 6.5vw, 6rem); }
+.lede { max-width: 40rem; margin-top: 1.3rem; font-size: clamp(1.08rem, 1.5vw, 1.25rem); line-height: 1.5; color: var(--soft); }
+
+/* Text of a terminal. */
+.cell { background: var(--cell); color: var(--cell-ink); border-radius: 4px; }
+.cell pre { margin: 0; padding: 1rem 1.15rem 1.15rem; overflow-x: auto; font-size: 0.875rem; line-height: 1.7; }
+.cell .dim { color: var(--cell-soft); }
+.cell .hot { color: var(--cell-red); }
+
+/* Added by scripts/copy.ts. */
+.copy { position: relative; min-width: 0; }
+.copy > pre { padding-right: 5.6rem !important; }
+.copy > button { position: absolute; top: 0.55rem; right: 0.55rem; min-height: 2.1rem; padding: 0.25rem 0.8rem; border: 0; border-radius: 3px; background: #2c2527; color: var(--cell-ink); font-size: 0.875rem; cursor: pointer; }
+.copy > button:hover { background: var(--cell-red); color: #1a0206; }
+
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

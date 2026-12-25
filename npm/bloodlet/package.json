@@ -1,7 +1,14 @@
 {
   "name": "bloodlet",
   "version": "0.1.0",
-  "description": "See what your AI coding agents are burning, live: a read-only, zero-proxy terminal monitor.",
+  "description": "See what your AI coding agents are burning, live, and catch the one stuck in a loop. Read-only, no proxy.",
+  "license": "MIT",
+  "homepage": "https://codeatspeed.github.io/bloodlet/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codeatspeed/bloodlet.git",
+    "directory": "npm/bloodlet"
+  },
   "bin": {
     "bloodlet": "bin/bloodlet.js"
   },
@@ -16,6 +23,8 @@
     "codex",
     "opencode",
     "antigravity",
+    "ai",
+    "agents",
     "tokens",
     "cost",
     "tui",
@@ -23,6 +32,7 @@
   ],
   "optionalDependencies": {
     "@bloodlet/linux-x64": "0.1.0",
+    "@bloodlet/linux-arm64": "0.1.0",
     "@bloodlet/darwin-arm64": "0.1.0",
     "@bloodlet/darwin-x64": "0.1.0"
   }

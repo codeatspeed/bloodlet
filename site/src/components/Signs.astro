@@ -1,0 +1,41 @@
+---
+// The three alerts, each as the turns that set it off.
+type Kind = "bad" | "edit" | "look" | "turn";
+interface Turn { say: string; kind: Kind; on?: boolean; note: string }
+const signs: { name: string; badge: string; title: string; text: string; turns: Turn[] }[] = [
+  { name: "REPEAT_FAIL", badge: "LOOP!", title: "It runs the same thing and expects better", text: "The same tool with the same input fails three times within five turns.",
+    turns: [{ say: "npm test", kind: "bad", note: "fails" }, { say: "npm test", kind: "bad", note: "fails" }, { say: "read retry.ts", kind: "look", note: "fine" }, { say: "npm test", kind: "bad", note: "fails", on: true }] },
+  { name: "THRASH", badge: "THRASH!", title: "It keeps editing and nothing changes", text: "One file edited, the same error back, three times over within ten turns.",
+    turns: [{ say: "edit auth.ts", kind: "edit", note: "saved" }, { say: "tsc", kind: "bad", note: "TS2345" }, { say: "edit auth.ts", kind: "edit", note: "saved" }, { say: "tsc", kind: "bad", note: "TS2345" }, { say: "edit auth.ts", kind: "edit", note: "saved" }, { say: "tsc", kind: "bad", note: "TS2345", on: true }] },
+  { name: "CACHE_BLEED", badge: "CACHE BLEED!", title: "It pays full price for old news", text: "Over $0.50 in two minutes with under 20% of the prompt cached. Something keeps breaking the cache.",
+    turns: [{ say: "$0.21", kind: "turn", note: "4% cached" }, { say: "$0.22", kind: "turn", note: "3% cached" }, { say: "$0.24", kind: "turn", note: "3% cached", on: true }] },
+];
+---
+<section class="wrap" id="signs">
+  <h2>Three signs it’s stuck</h2>
+  <p class="lede">No model judges your agent. Each alert is plain arithmetic over its last few turns, and it says what the loop has cost since it began.</p>
+  {signs.map((s) => (
+    <article>
+      <div><h3>{s.title}</h3><p>{s.text}</p></div>
+      <ol aria-label={`Turns that raise ${s.name}`}>
+        {s.turns.map((t) => <li class:list={[t.kind, t.on && "on"]}><code>{t.say}</code><span>{t.note}</span></li>)}
+      </ol>
+      <p class="badge">{s.badge}</p>
+    </article>
+  ))}
+</section>
+
+<style>
+  article { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 1fr) 9rem; align-items: center; gap: 1.2rem clamp(1.2rem, 3vw, 2.6rem); padding-block: 1.9rem; border-top: 1px solid var(--line); }
+  .lede { margin-bottom: clamp(2rem, 4vw, 3.4rem); }
+  article div p { margin-top: 0.5rem; color: var(--soft); }
+  ol { display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  li { flex: 1 1 0; min-width: 0; display: grid; align-content: space-between; gap: 1rem; min-height: 6.4rem; padding: 0.7rem 0.75rem; background: var(--wash); font-size: 0.95rem; }
+  li code { overflow-wrap: anywhere; line-height: 1.35; }
+  li span { color: var(--soft); }
+  .bad, .turn { box-shadow: inset 0 -5px var(--blood); }
+  .on { background: var(--red); color: var(--on-red); box-shadow: none; }
+  .on span { color: inherit; }
+  .badge { justify-self: start; font-size: 1.6rem; font-weight: 740; font-stretch: 70%; line-height: 1; color: var(--blood); white-space: nowrap; }
+  @media (max-width: 60rem) { article { grid-template-columns: minmax(0, 1fr); } ol { flex-wrap: wrap; } li { flex: 1 1 28%; min-height: 5.4rem; } }
+</style>

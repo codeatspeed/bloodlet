@@ -1,0 +1,55 @@
+---
+// The demo as the terminal showed it, recorded by scripts/record.mjs, with its burn as the time line.
+import demo from "../data/demo.json";
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const most = 2, n = demo.burn.length - 1;
+const line = demo.burn.map((v, i) => `${(i / n) * 1000} ${(100 - (v / most) * 100).toFixed(1)}`).join("L");
+const views = [["dollars", "Dollars"], ["plan", "Max plan"], ["calm", "No gore"]];
+---
+<figure id="replay" data-from={`${base}replay/`}>
+  <canvas role="img" aria-label="Recording of the bloodlet demo. Four agent sessions are listed with their burn per minute. At second five OpenCode's session turns red: the same npm test keeps failing, and it burns $1.85 a minute."></canvas>
+  <div class="bar">
+    <button type="button" class="play">Pause</button>
+    <div class="track">
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="under" d={`M0 100L${line}L1000 100Z`} /><path class="over" d={`M${line}`} /></svg>
+      <i class="alarm" style="left:33.333%"></i>
+      <i class="head"></i>
+      <input type="range" min="0" max="15" step="0.1" value="0" aria-label="Time in the recording" />
+    </div>
+    <p class="now"><b>$0.04</b> a minute<br /><b class="waste">$0.00</b> wasted</p>
+  </div>
+  <figcaption>
+    <div role="group" aria-label="View">{views.map(([id, name], i) => <button type="button" data-view={id} aria-pressed={String(i === 0)}>{name}</button>)}</div>
+    <p>A recording of <code>bloodlet --demo</code>. The sessions are simulated. The curve is OpenCode’s burn, and the mark is the alert.</p>
+  </figcaption>
+</figure>
+<script type="application/json" id="demo" set:html={JSON.stringify({ burn: demo.burn, wasted: demo.wasted })} />
+
+<script>
+  import "../scripts/replay";
+</script>
+
+<style>
+  figure { margin: 0; }
+  canvas { display: block; width: 100%; aspect-ratio: 120 / 68; border-radius: 6px; background: #0a0a0c; }
+  @media (max-width: 47.99rem) { canvas { aspect-ratio: 58 / 60; } }
+  .bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 1.2rem; margin-top: 0.9rem; }
+  button { min-height: 2.75rem; padding: 0.4rem 1rem; border: 1.5px solid currentColor; border-radius: 3px; background: none; cursor: pointer; }
+  button:hover, button[aria-pressed="true"] { background: var(--on-red); border-color: var(--on-red); color: var(--red); }
+  .play { width: 6.6rem; }
+  .track { position: relative; height: 3.4rem; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .under { fill: var(--deep); opacity: 0.45; }
+  .over { fill: none; stroke: var(--on-red); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+  i { position: absolute; top: 0; bottom: 0; pointer-events: none; }
+  .alarm { border-left: 2px dashed var(--on-red); opacity: 0.7; }
+  .head { left: 0; width: 4px; margin-left: -2px; background: var(--on-red); }
+  input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+  .track:has(input:focus-visible) { outline: 2px solid currentColor; outline-offset: 4px; }
+  .now { min-width: 8.5rem; line-height: 1.35; font-variant-numeric: tabular-nums; }
+  .now b { font-size: 1.25rem; font-weight: 740; font-stretch: 80%; }
+  figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 0.8rem 1.6rem; margin-top: 1.1rem; }
+  figcaption div { display: flex; gap: 0.5rem; }
+  figcaption p { flex: 1 1 18rem; font-size: 0.95rem; }
+  @media (max-width: 40rem) { .bar { grid-template-columns: auto 1fr; } .track { grid-row: 1; grid-column: 1 / -1; } button { padding-inline: 0.8rem; } }
+</style>

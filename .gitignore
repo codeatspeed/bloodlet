@@ -9,3 +9,4 @@
 /bloodlet
 node_modules/
 /npm/*/bin/bloodlet
+/dist/

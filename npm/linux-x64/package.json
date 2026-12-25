@@ -2,6 +2,13 @@
   "name": "@bloodlet/linux-x64",
   "version": "0.1.0",
   "description": "The bloodlet binary for Linux x86-64.",
+  "license": "MIT",
+  "homepage": "https://codeatspeed.github.io/bloodlet/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codeatspeed/bloodlet.git",
+    "directory": "npm/linux-x64"
+  },
   "os": [
     "linux"
   ],

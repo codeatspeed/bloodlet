@@ -1,0 +1,9 @@
+---
+import Doc from "../layouts/Doc.astro";
+import * as guide from "../../../docs/guide.md";
+import { html, sections } from "../scripts/text";
+const parts = sections(await html(guide, "docs"));
+---
+<Doc title="bloodlet guide" description="How to install and use bloodlet: keys, plan mode, your own prices, JSON for scripts, and how far to trust the numbers." heading="Leave it running" parts={parts}>
+  <Fragment slot="lede">Open it in a terminal next to your agents. It finds their sessions by itself and rings when one is stuck.</Fragment>
+</Doc>

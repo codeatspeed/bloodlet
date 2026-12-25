@@ -1,0 +1,32 @@
+---
+// What it reads, and what it does not do.
+const agents = [["Claude Code", "~/.claude/projects"], ["OpenCode", "~/.local/share/opencode/opencode.db"], ["Codex CLI", "~/.codex/sessions"], ["Antigravity", "~/.gemini/antigravity-cli"]];
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+---
+<section class="wrap" id="reads">
+  <div>
+    <h2>It reads the logs you already have</h2>
+    <p class="lede">Your agents write down every turn. Bloodlet follows those files, so there is no proxy to trust with your keys and nothing to set up. If it stops, your agents don’t notice. <a href={`${base}how-it-works/`}>How it works</a></p>
+    <dl class="agents">{agents.map(([name, path]) => <div><dt>{name}</dt><dd><code>{path}</code></dd></div>)}</dl>
+  </div>
+  <dl class="facts">
+    <div><dd>0</dd><dt>network connections, and no file opened for writing</dt></div>
+    <div><dd>0.23 s</dd><dt>to read a day of real logs, 87 MB, on a shared 6-CPU server</dt></div>
+    <div><dd>9 MB</dd><dt>of memory while it runs</dt></div>
+  </dl>
+</section>
+
+<style>
+  section { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 3rem clamp(2rem, 6vw, 6rem); }
+  dl { margin: 0; }
+  .agents { margin-top: 2.2rem; }
+  .agents div { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: 0.2rem 1rem; padding-block: 0.7rem; border-top: 1px solid var(--line); }
+  .agents dt { font-weight: 640; }
+  .agents dd { margin: 0; color: var(--soft); overflow-wrap: anywhere; }
+  .facts { display: grid; align-content: space-between; gap: 1.8rem; }
+  .facts dd { margin: 0; font-size: clamp(3.4rem, 7vw, 5.6rem); font-weight: 740; font-stretch: 66%; line-height: 0.9; letter-spacing: -0.015em; color: var(--blood); }
+  .facts dt { margin-top: 0.5rem; max-width: 20rem; }
+  .facts div { display: flex; flex-direction: column; }
+  @media (max-width: 54rem) { section { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 30rem) { .agents div { grid-template-columns: minmax(0, 1fr); } }
+</style>
