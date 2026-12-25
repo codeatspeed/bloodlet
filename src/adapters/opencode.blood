@@ -13,6 +13,8 @@ priv struct OcSession {
     since: i64
 }
 
+priv struct OcModel { model: str, provider: str }
+
 pub struct OpenCode {
     path: str
     /// What `oc_stamp` said when the database was last read.
@@ -26,6 +28,8 @@ pub struct OpenCode {
     message_row: i64 = 0
     part_row: i64 = 0
     sessions: Map<str, OcSession> = Map.new()
+    /// What each session last used, for a compaction that doesn't say.
+    used: Map<str, OcModel> = Map.new()
     billed: Map<u64, Billed> = Map.new()
     costs: Map<u64, f64> = Map.new()
     /// Messages and tool calls that were still under way when last read.
@@ -35,6 +39,8 @@ pub struct OpenCode {
     begun: Set<u64> = Set.new()
     /// Tool calls already reported as over.
     ended: Set<u64> = Set.new()
+    /// How each provider signed in when last read, hashed.
+    signed_in: u64 = 0
     /// What went wrong on the last look, or "".
     trouble: str = ""
 }
@@ -127,6 +133,7 @@ priv fn oc_tables(v2: bool) -> OcTables {
 priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
     let v2 = db.query("select name from sqlite_master where type = 'table' and name = 'session_v2'")?.len() > 0
     if v2 != o.v2 { o.v2 = v2; o.started = false; o.sessions.clear(); o.open_messages.clear(); o.open_parts.clear() }
+    if v2 { oc_sign_ins(mut o, mut db, mut sink)? }
     let t = oc_tables(v2)
     // What names a part: OpenCode 2 has only its message and place, so there it is the message.
     let part_id = if v2 { "message_id" } else { "id" }
@@ -174,6 +181,25 @@ priv fn oc_read(mut o: OpenCode, mut db: bsqlite.Database, since_ms: i64, mut si
         }
         o.message_row = message_top
     }
+}
+
+/// OpenCode 2 keeps its sign-ins here, where older versions had `auth.json`. The query answers what kind
+/// each is; the keys themselves never leave the database.
+priv fn oc_sign_ins(mut o: OpenCode, mut db: bsqlite.Database, mut sink: Sink) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("select name from sqlite_master where type = 'table' and name = 'credential'")?.len() == 0 { return }
+    // Of several for one provider the active one comes last, and counts.
+    let r = db.query("select integration_id, instr(value, '\"type\":\"oauth\"'), instr(value, '\"type\":\"key\"') from credential where integration_id is not null order by coalesce(active, 0), time_created")?
+    let found: Vec<Account> = []
+    let h: u64 = 1
+    for i in 0..r.len() {
+        let provider = cell_str(r, i, 0)
+        let billing: Billing = if cell_i64(r, i, 1) > 0 { .Subscription } else if cell_i64(r, i, 2) > 0 { .ApiKey } else { .Unknown }
+        h = hash_two(hash_two(h, hash_bytes(provider)), if billing is .Subscription { 1 } else if billing is .ApiKey { 2 } else { 3 })
+        found.push(Account { agent: .OpenCode, provider: move provider, billing })
+    }
+    if h == o.signed_in { return }
+    o.signed_in = h
+    for a in found { sink.accounts.push(a.clone()) }
 }
 
 /// Reads one session from its start, through the session indexes.
@@ -289,7 +315,11 @@ priv fn oc_turn(mut o: OpenCode, session: str, id: str, m: std.json.Cursor, mut 
     e.timestamp_ms = if completed > 0 { completed } else { created }
     e.model = m.str_or("modelID", "")?
     e.provider = m.str_or("providerID", "")?
-    if o.v2 { if m.opt_field("model")? is .Some(of) { e.model = of.str_or("id", "")?; e.provider = of.str_or("providerID", "")? } }
+    if o.v2 {
+        if m.opt_field("model")? is .Some(of) { e.model = of.str_or("id", "")?; e.provider = of.str_or("providerID", "")? }
+        if e.model.len() > 0 { o.used.insert(session.clone(), OcModel { model: e.model.clone(), provider: e.provider.clone() }) }
+        else if o.used.get_view_str(session) is .Some(u) { e.model = u.model.clone(); e.provider = u.provider.clone() }
+    }
     if e.lane != 0 { e.lane_name = m.str_or("agent", m.str_or("mode", "")?)? }
     e.tokens_in = now.input.saturating_sub(old.input)
     e.tokens_out = now.output.saturating_sub(old.output)

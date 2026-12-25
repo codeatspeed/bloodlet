@@ -499,17 +499,20 @@ test "OpenCode 2: turns, calls and subagents from its own tables; what a fork co
         let turn = "\"time\":{\"created\":1798124400000,\"completed\":1798124402500},\"agent\":\"build\",\"model\":{\"id\":\"claude-opus-5-6\",\"providerID\":\"anthropic\"},\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":100,\"output\":20,\"reasoning\":5,\"cache\":{\"read\":800,\"write\":100}}}"
         sql(mut db, "insert into session_v2 values ('s1', null, null, '/home/me/web', 1, $NOW), ('kid', 's1', null, '/home/me/web', 1, $NOW), ('fork', null, 's1', '/home/me/web', $NOW, $NOW)")?
         // Taken over from the old table, with its call inside; then a new one, its call in a row of its own.
-        sql(mut db, "insert into session_message values ('m0', 's1', 'assistant', 1, 1798124400000, 1, '{\"content\":[$call],$turn'), ('u1', 's1', 'user', 2, 1798124400000, 1, '{\"text\":\"hi\"}'), ('m1', 's1', 'assistant', 3, 1798124400000, 1, '{\"content\":[],$turn'), ('k1', 'kid', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn'), ('f1', 'fork', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn')")?
+        sql(mut db, "insert into session_message values ('m0', 's1', 'assistant', 1, 1798124400000, 1, '{\"content\":[$call],$turn'), ('u1', 's1', 'user', 2, 1798124400000, 1, '{\"text\":\"hi\"}'), ('m1', 's1', 'assistant', 3, 1798124400000, 1, '{\"content\":[],$turn'), ('x1', 's1', 'compaction', 4, 1798124400001, 1, '{\"status\":\"failed\",\"time\":{\"created\":1798124400001},\"tokens\":{\"input\":7,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}'), ('k1', 'kid', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn'), ('f1', 'fork', 'assistant', 1, 1798124400000, 1, '{\"content\":[],$turn')")?
         sql(mut db, "insert into session_part values ('m1', 's1', 0, 'text', null, 1, 1, '{\"type\":\"text\",\"text\":\"x\"}'), ('m1', 's1', 1, 'tool', 'c1', 1, 1, '$call'), ('f1', 'fork', 1, 'tool', 'c1', 1, 1, '$call')")?
+        sql(mut db, "create table credential (id text primary key, integration_id text, value text not null, active integer, time_created integer not null)")?
+        sql(mut db, "insert into credential values ('1', 'anthropic', '{\"type\":\"oauth\",\"access\":\"SECRET\"}', 1, 1), ('2', 'anthropic', '{\"type\":\"key\",\"key\":\"SECRET\"}', 0, 2), ('3', 'openai', '{\"type\":\"key\",\"key\":\"SECRET\"}', null, 3)")?
         let o = OpenCode { path: path.clone() }
         let sink = Sink {}
         provide { ReadOnlyFs } { o.poll(NOW - DAY_MS, NOW, mut sink) }
         assert o.trouble == ""
         let e = Engine.new(Pricing.new(), NOW)
         e.take(mut sink)
+        assert e.billing(.OpenCode, "anthropic") is .Subscription && e.billing(.OpenCode, "openai") is .ApiKey
         assert e.sessions.len() == 1
         let s = e.sessions[0]
-        assert s.id == "s1" && s.project == "web" && s.provider == "anthropic" && s.turns == 3 && s.lanes.len() == 2 && s.tokens_in == 300 && s.tokens_out == 75
+        assert s.id == "s1" && s.project == "web" && s.provider == "anthropic" && s.turns == 4 && s.lanes.len() == 2 && s.tokens_in == 307 && s.tokens_out == 75
         assert s.feed.len() == 2 && s.feed[1].is_error && s.feed[1].target == "npm test"
         // Under way: the call is reported when it starts, and its answer and the tokens when they come.
         let going = call.replace("completed\",\"input", "running\",\"input").replace("c1", "c2")

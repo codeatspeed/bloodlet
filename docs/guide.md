@@ -67,7 +67,7 @@ Each agent on the machine gets a line at the top. Bloodlet works out who pays fo
 | --- | --- | --- |
 | Claude Code | `~/.claude.json` names a plan | an approved `ANTHROPIC_API_KEY`, a key helper, or a cloud provider in its settings |
 | Codex CLI | `~/.codex/auth.json` says `chatgpt` | it says `apikey` |
-| OpenCode | the provider signed in with `oauth` | it signed in with `api`, or its key is in the environment |
+| OpenCode | the provider signed in with `oauth` | it signed in with a key, or its key is in the environment |
 | Antigravity | never known | never known |
 
 - **On a subscription** the bars show how much of the 5-hour and 7-day limits is used, as the provider last
