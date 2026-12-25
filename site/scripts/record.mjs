@@ -45,12 +45,13 @@ function cells(text, cols, rows, styles) {
   return grid;
 }
 
-async function record(name, cols, rows, ...flags) {
+async function record(name, cols, rows, keys, ...flags) {
   const tmux = (...a) => run("tmux", ["-L", `rec-${name}`, "-f", "/dev/null", ...a], { maxBuffer: 1 << 24 });
   const styles = new Map([[",,0", 0]]), frames = [];
   let last = Array.from({ length: cols * rows }, () => [" ", 0]);
   await tmux("new-session", "-d", "-s", "d", "-x", `${cols}`, "-y", `${rows}`, `env COLORTERM=truecolor TZ=UTC ${bin} --demo --silent ${flags.join(" ")}`);
   const start = performance.now();
+  if (keys) { await new Promise((r) => setTimeout(r, 60)); await tmux("send-keys", "-t", "d", keys); }
   for (let next = 0; next <= SECONDS * 1000; next += EVERY_MS) {
     await new Promise((r) => setTimeout(r, Math.max(0, start + next - performance.now())));
     const at = Math.round(performance.now() - start), now = cells((await tmux("capture-pane", "-e", "-p", "-t", "d")).stdout, cols, rows, styles);
@@ -69,10 +70,10 @@ async function record(name, cols, rows, ...flags) {
   console.log(`${name}: ${frames.length} frames`);
 }
 
-const views = [["dollars"], ["plan", "--plan", "max"], ["calm", "--no-gore"]];
+const views = [["main", ""], ["tree", "t"], ["calm", "", "--no-gore"]];
 await Promise.all(views.flatMap(([name, ...flags]) => [record(`${name}-wide`, 120, 34, ...flags), record(`${name}-narrow`, 58, 30, ...flags)]));
 
 // The same fifteen seconds as `--json` tells them.
 const lines = execFileSync(bin, ["--demo", "--json"], { encoding: "utf8" }).trim().split("\n").map((l) => JSON.parse(l));
 const loop = (l) => l.sessions.find((s) => s.agent === "opencode");
-out("src/data/demo.json", { burn: lines.map((l) => loop(l).burn_usd_per_min), wasted: lines.map((l) => l.totals.wasted_usd), line: { ...lines[10], sessions: [loop(lines[10])] } });
+out("src/data/demo.json", { burn: lines.map((l) => loop(l).burn_usd_per_min), wasted: lines.map((l) => loop(l).alerts.reduce((sum, a) => sum + a.wasted_usd, 0)), line: { ...lines[10], sessions: [loop(lines[10])] } });

@@ -12,11 +12,12 @@ const demo: { burn: number[]; wasted: number[] } = JSON.parse(document.querySele
 const narrow = matchMedia("(max-width: 47.99rem)"), still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 let tape: Tape | null = null, chars: string[] = [], styles: number[] = [], shown = 0;
-let view = "dollars", time = still ? 9 : 0, playing = !still, visible = true, last = 0, asked = 0;
+let view = "main", time = still ? 9 : 0, playing = !still, visible = true, last = 0, asked = 0;
 let w = 0, h = 0;
 
 function shape(c: string, x: number, y: number): boolean {
-  const u = c.codePointAt(0)!, box = (l: number, t: number, r: number, b: number) => pen.fillRect(Math.round(x + l * w), Math.round(y + t * h), Math.round(x + r * w) - Math.round(x + l * w), Math.round(y + b * h) - Math.round(y + t * h));
+  const u = c.codePointAt(0)!, px = (v: number) => Math.round(v + 1e-6), // Two neighbours reach their shared edge by different sums.
+    box = (l: number, t: number, r: number, b: number) => pen.fillRect(px(x + l * w), px(y + t * h), px(x + r * w) - px(x + l * w), px(y + b * h) - px(y + t * h));
   if (u === 0x2580) box(0, 0, 1, 0.5);
   else if (u >= 0x2581 && u <= 0x2588) box(0, 1 - (u - 0x2580) / 8, 1, 1);
   else if (u >= 0x2589 && u <= 0x258f) box(0, 0, (0x2590 - u) / 8, 1);

@@ -5,13 +5,13 @@
 
 *⚠️ Built in pre-alpha Blood. Experimental, zero-proxy, read-only.*
 
-See what your AI coding agents are burning, live, and catch the one that is stuck in a loop.
+**htop for AI coding agents.** See what each one is burning, live, and catch the one that is stuck in a loop.
 
 Bloodlet follows the logs that Claude Code, OpenCode, Codex CLI and Google Antigravity already write.
-It never sits between an agent and its provider, never writes to an agent's files, and makes no
-network connections.
+There is nothing to set up: it finds the agents on your machine, and whether each runs on a subscription or
+an API key. It never sits between an agent and its provider, and it cannot write to an agent's files.
 
-![The demo: OpenCode burns $1.85 a minute failing the same test again and again](assets/demo.png)
+![The demo: a meter for each agent, and OpenCode burning $1.85 a minute failing the same test again and again](assets/demo.png)
 
 **[Website](https://codeatspeed.github.io/bloodlet/)** · **[Guide](docs/guide.md)** · **[How it works](docs/how-it-works.md)**
 
@@ -26,10 +26,13 @@ For Linux (x64 and arm64) and macOS 15 or later. [The script](site/public/instal
 `~/.local/bin`. It is not on npm yet.
 
 ```sh
-bloodlet --demo      # 15 seconds of a simulated runaway loop; reads none of your logs
-bloodlet             # your own sessions, in dollars
-bloodlet --plan max  # the same as a share of a subscription
+bloodlet --demo  # 15 seconds of a simulated runaway loop; reads none of your logs
+bloodlet         # your own agents
 ```
+
+At the top is a meter per agent, like htop's for processors. On a subscription it shows how much of the 5-hour
+and 7-day limits is used, on an API key today's dollars. A `~` before an amount means nobody bills you for it: it is
+what the tokens would have cost at API prices. The two are never added up.
 
 ## Alerts
 
@@ -46,13 +49,13 @@ you: stopping the agent is up to you.
 
 | Option | What it does |
 | --- | --- |
-| `--plan pro\|max\|ultra` | Shows a subscription's 5-hour and 7-day quota instead of dollars |
 | `--json` | Prints a JSON snapshot every 500 ms, one per line |
 | `--once` | Prints one JSON snapshot and exits |
 | `--demo` | Plays the simulated loop; works with `--json` too |
 | `--no-gore` | Starts in monochrome, without the blood |
 | `--silent` | Never rings the bell |
 | `--tui` | Always draws in cells, even inside [Tern](https://docs.stencil.so/tern) |
+| `--update-prices` | Fetches today's model prices with `curl` and exits. Nothing else uses the network |
 | `--wsl-win` | Also reads the logs of Windows users under `/mnt/c/Users` |
 
 The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the numbers.
@@ -64,7 +67,9 @@ The [guide](docs/guide.md) has the keys, custom prices, and how far to trust the
 | `src/adapters/` | one file per agent, turning its logs into one kind of event |
 | `src/tail.blood` | finds the logs and follows them |
 | `src/engine.blood`, `src/detector.blood` | sessions, spend over time, and the three alerts |
-| `src/pricing.blood`, `src/quota.blood` | list prices and subscription arithmetic |
+| `src/readonly.blood` | the layer that refuses every write |
+| `src/account.blood`, `src/quota.blood` | who pays for each agent, and how much of a plan is used |
+| `src/pricing.blood`, `src/prices.blood` | prices checked by hand, and the list from [models.dev](https://models.dev) |
 | `src/ui/` | the terminal view, the blood, and native views inside Tern |
 | `src/snapshot.blood`, `src/demo.blood` | the JSON output, and the simulated loop |
 
@@ -80,6 +85,8 @@ BLOOD_CPU=generic blood build --release -o bloodlet
 scripts/build-release.sh                               # the binaries for all four platforms
 scripts/package-release.sh dist                        # the archives and checksums of a release
 node --test npm/shim.test.mjs
+scripts/prices.sh ./bloodlet                           # before a release: fresh prices
+bench/bench.py ./bloodlet                              # speed and memory, against targets
 cd site && npm ci && npm run dev                       # the website
 ```
 

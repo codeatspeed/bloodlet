@@ -1,0 +1,29 @@
+# Once a week, asks the latest release for models.dev's prices and commits the built-in list if one
+# has changed. The next release then carries it; anyone can have it sooner with --update-prices.
+name: Prices
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: BLOODLET_DIR="$RUNNER_TEMP" sh site/public/install.sh
+      - run: scripts/prices.sh "$RUNNER_TEMP/bloodlet"
+      - name: Commit what changed
+        run: |
+          # The date in the first line does not count.
+          if [ "$(git diff -U0 src/prices.blood | grep -c '^[+-][a-z]')" -eq 0 ]; then echo "No price has changed."; exit 0; fi
+          git diff -U0 src/prices.blood
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: prices from models.dev" src/prices.blood
+          git push

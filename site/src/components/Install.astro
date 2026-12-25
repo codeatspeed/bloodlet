@@ -11,11 +11,10 @@ const repo = "https://github.com/codeatspeed/bloodlet";
       <p>It checks the download and puts one file in <code>~/.local/bin</code>, without <code>sudo</code>. <a href={`${repo}/blob/main/site/public/install.sh`}>Read the script</a>, or <a href={`${base}guide/#install`}>build it yourself</a>.</p>
       <h3>Run it</h3>
       <div class="cell"><pre data-copy tabindex="0" aria-label="First commands"><span class="dim">$</span> bloodlet --demo
-<span class="dim">$</span> bloodlet
-<span class="dim">$</span> bloodlet --plan max</pre></div>
-      <p>The demo reads none of your logs. The second shows your own sessions in dollars, the third as a share of a subscription.</p>
+<span class="dim">$</span> bloodlet</pre></div>
+      <p>The demo reads none of your logs. The second finds your own agents, with nothing to set up. Press <code>?</code> for the keys.</p>
       <h3>Or put it in a script</h3>
-      <div class="cell"><pre data-copy tabindex="0" aria-label="Example script"><span class="dim">$</span> bloodlet --once | jq '.totals.wasted_usd'</pre></div>
+      <div class="cell"><pre data-copy tabindex="0" aria-label="Example script"><span class="dim">$</span> bloodlet --once | jq '.totals.billed_today_usd'</pre></div>
       <p><code>--json</code> keeps printing, one line every half second. <a href={`${base}guide/#scripts`}>What’s in it</a></p>
     </div>
     <div>
@@ -24,7 +23,7 @@ const repo = "https://github.com/codeatspeed/bloodlet";
         <li><strong>⚠️ Built in pre-alpha Blood.</strong> Experimental, zero-proxy, read-only. Expect rough edges.</li>
         <li><strong>It tells you, and stops there.</strong> It never pauses or kills an agent.</li>
         <li><strong>Dollars run a little low.</strong> Claude Code doesn’t log every request it makes. In the session we compared, the real bill was about 5% higher.</li>
-        <li><strong>Quotas are estimates.</strong> Providers don’t publish their limits. When Claude Code or Codex has saved its provider’s own percentage, that is used instead.</li>
+        <li><strong>Quotas are as fresh as the last report.</strong> They are the provider’s own percentages, as Claude Code and Codex save them. In between, Bloodlet estimates.</li>
         <li><strong>It sees this machine.</strong> Usage on your other computers isn’t in the logs here.</li>
         <li><strong>Linux, or macOS 15 and later.</strong> On Windows, use WSL.</li>
       </ul>

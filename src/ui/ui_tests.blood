@@ -162,6 +162,20 @@ test "each agent has a meter in its own money: quota for a plan, dollars for a k
     assert line_of(screen(small), 1).contains("claude 58% of 5h")
 }
 
+test "no column runs into the next, at any width" {
+    let a = demo_app(9_000, false)
+    for cols in 50u64..200u64 {
+        let g = terminal.new_grid(cols, 24)
+        a.paint(mut g)
+        let s = screen(g)
+        let loop_row = ""
+        for l in s.lines() { if l.contains("LOOP!") { loop_row = l.clone(); break } }
+        // The project may be cut short, but never written over: a space stands before the status.
+        assert loop_row.contains(" LOOP! ") && loop_row.contains(" $$1.85")
+        assert s.contains(" STATUS ") && s.contains(" BURN/MIN")
+    }
+}
+
 test "the tree lists subagents under their session, and picking one survives a sort" {
     let a = demo_app(9_000, false)
     let g = terminal.new_grid(140, 40)

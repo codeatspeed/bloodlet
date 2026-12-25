@@ -114,6 +114,7 @@ priv fn left(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.
 }
 
 priv fn right(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    if w == 0 { return }
     let n = std.text.str_width(s)
     if n >= w { left(mut g, x, y, w, s, st) } else { left(mut g, x + w - n, y, n, s, st) }
 }
@@ -123,7 +124,7 @@ priv fn fill(mut g: terminal.Grid, x: u64, y: u64, w: u64, ch: u32, st: terminal
 }
 
 /// Where each table column goes. A width of 0 leaves it out.
-priv struct Columns { agent: u64, project: u64, project_w: u64, model: u64, model_w: u64, status: u64, turns: u64, turns_w: u64, cache: u64, burn: u64, burn_w: u64, total: u64, total_w: u64 }
+priv struct Columns { agent: u64, project: u64, project_w: u64, model: u64, model_w: u64, status: u64, turns: u64, turns_w: u64, cache: u64, cache_w: u64, burn: u64, burn_w: u64, total: u64, total_w: u64 }
 
 priv const AGENT_W: u64 = 11
 priv const STATUS_W: u64 = 12
@@ -133,21 +134,23 @@ priv const BURN_W: u64 = 11
 priv const ROOMY: u64 = 100
 
 priv fn columns(cols: u64) -> Columns {
-    let total_w: u64 = 10
+    // Too narrow for all of them, the least pressing go first.
+    let total_w: u64 = if cols >= 62 { 10 } else { 0 }
+    let cache_w: u64 = if cols >= 71 { CACHE_W } else { 0 }
     let turns_w: u64 = if cols >= 76 { 5 } else { 0 }
     let burn_w: u64 = if cols < ROOMY { 9 } else { BURN_W }
-    let fixed = 2 + AGENT_W + 2 + 2 + STATUS_W + 2 + (if turns_w > 0 { turns_w + 2 } else { 0 }) + CACHE_W + 2 + burn_w + 2 + total_w + 2
+    let fixed = 2 + AGENT_W + 2 + 2 + STATUS_W + 2 + (if turns_w > 0 { turns_w + 2 } else { 0 }) + (if cache_w > 0 { cache_w + 2 } else { 0 }) + burn_w + 2 + (if total_w > 0 { total_w + 2 } else { 0 })
     let rest = if cols > fixed + 6 { cols - fixed } else { 6 }
     let model_w = if rest >= 32 { std.num.min(rest * 45 / 100, 26) } else { 0 }
     let project_w = std.num.min(rest - (if model_w > 0 { model_w + 2 } else { 0 }), 44)
     let project = 2 + AGENT_W + 2
     let model = project + project_w + 2
-    let total = cols - total_w - 2
+    let total = cols - (if total_w > 0 { total_w + 2 } else { 0 })
     let burn = total - burn_w - 2
-    let cache = burn - CACHE_W - 2
+    let cache = burn - (if cache_w > 0 { cache_w + 2 } else { 0 })
     let turns = cache - (if turns_w > 0 { turns_w + 2 } else { 0 })
     let status = turns - STATUS_W - 2
-    Columns { agent: 2, project, project_w, model, model_w, status, turns, turns_w, cache, burn, burn_w, total, total_w }
+    Columns { agent: 2, project, project_w, model, model_w, status, turns, turns_w, cache, cache_w, burn, burn_w, total, total_w }
 }
 
 /// The row on screen of the worst alarm, for the blood to flow from.
@@ -280,7 +283,7 @@ priv fn paint_table(mut g: terminal.Grid, u: Ui, e: Engine, p: Palette, l: Layou
     if c.model_w > 0 { left(mut g, c.model, y, c.model_w, "MODEL", name) }
     left(mut g, c.status, y, STATUS_W, "STATUS", if u.sort is .Recent { lit } else { name })
     if c.turns_w > 0 { right(mut g, c.turns, y, c.turns_w, "TURNS", if u.sort is .Turns { lit } else { name }) }
-    right(mut g, c.cache, y, CACHE_W, "CACHE %", if u.sort is .Cache { lit } else { name })
+    right(mut g, c.cache, y, c.cache_w, "CACHE %", if u.sort is .Cache { lit } else { name })
     right(mut g, c.burn, y, c.burn_w, "BURN/MIN", if u.sort is .Burn { lit } else { name })
     right(mut g, c.total, y, c.total_w, "TOTAL", if u.sort is .Total { lit } else { name })
     if u.rows.len() == 0 {
@@ -311,7 +314,7 @@ priv fn paint_session(mut g: terminal.Grid, u: Ui, e: Engine, s: Session, y: u64
     if c.model_w > 0 { left(mut g, c.model, y, c.model_w, short_model(s.model), if bad { base } else { ink_on(p.dim, bg) }) }
     left(mut g, c.status, y, STATUS_W, s.status_label(e.now_ms), if bad { base } else if active { ink_on(p.good, bg) } else { ink_on(p.faint, bg) })
     if c.turns_w > 0 { right(mut g, c.turns, y, c.turns_w, "${s.turns}", base) }
-    right(mut g, c.cache, y, CACHE_W, if s.input_tokens() == 0 { "-" } else { percent(s.cache_ratio() * 100.0, 1) }, base)
+    right(mut g, c.cache, y, c.cache_w, if s.input_tokens() == 0 { "-" } else { percent(s.cache_ratio() * 100.0, 1) }, base)
     let burn = s.burn(e.now_ms)
     let billing = e.billing_of(s)
     right(mut g, c.burn, y, c.burn_w, if burn > 0.0 { spend_text(burn, billing) } else { "-" }, if bad { base } else { ink_on(burn_ink(burn, p), bg) })
@@ -336,7 +339,7 @@ priv fn paint_lane(mut g: terminal.Grid, e: Engine, si: u64, li: u64, y: u64, la
     if c.model_w > 0 { left(mut g, c.model, y, c.model_w, short_model(v.model), ink_on(p.dim, bg)) }
     left(mut g, c.status, y, STATUS_W, status, if running { ink_on(p.good, bg) } else if bad { base } else { ink_on(p.faint, bg) })
     if c.turns_w > 0 { right(mut g, c.turns, y, c.turns_w, "${v.turn_no}", base) }
-    right(mut g, c.cache, y, CACHE_W, if v.input == 0 { "-" } else { percent(v.cache_read.to_f64() * 100.0 / v.input.to_f64(), 1) }, base)
+    right(mut g, c.cache, y, c.cache_w, if v.input == 0 { "-" } else { percent(v.cache_read.to_f64() * 100.0 / v.input.to_f64(), 1) }, base)
     let burn = v.burn(e.now_ms)
     right(mut g, c.burn, y, c.burn_w, if burn > 0.0 { spend_text(burn, billing) } else { "-" }, ink_on(burn_ink(burn, p), bg))
     right(mut g, c.total, y, c.total_w, spend_text(v.cost, billing), base)

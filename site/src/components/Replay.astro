@@ -4,7 +4,7 @@ import demo from "../data/demo.json";
 const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 const most = 2, n = demo.burn.length - 1;
 const line = demo.burn.map((v, i) => `${(i / n) * 1000} ${(100 - (v / most) * 100).toFixed(1)}`).join("L");
-const views = [["dollars", "Dollars"], ["plan", "Max plan"], ["calm", "No gore"]];
+const views = [["main", "Sessions"], ["tree", "Tree"], ["calm", "No gore"]];
 ---
 <figure id="replay" data-from={`${base}replay/`}>
   <canvas role="img" aria-label="Recording of the bloodlet demo. Four agent sessions are listed with their burn per minute. At second five OpenCode's session turns red: the same npm test keeps failing, and it burns $1.85 a minute."></canvas>

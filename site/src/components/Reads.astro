@@ -6,13 +6,13 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 <section class="wrap" id="reads">
   <div>
     <h2>It reads the logs you already have</h2>
-    <p class="lede">Your agents write down every turn. Bloodlet follows those files, so there is no proxy to trust with your keys and nothing to set up. If it stops, your agents don’t notice. <a href={`${base}how-it-works/`}>How it works</a></p>
+    <p class="lede">Your agents write down every turn. Bloodlet follows those files, so there is no proxy to trust with your keys. From the same places it learns whether each agent runs on a subscription or an API key. If it stops, your agents don’t notice. <a href={`${base}how-it-works/`}>How it works</a></p>
     <dl class="agents">{agents.map(([name, path]) => <div><dt>{name}</dt><dd><code>{path}</code></dd></div>)}</dl>
   </div>
   <dl class="facts">
-    <div><dd>0</dd><dt>network connections, and no file opened for writing</dt></div>
-    <div><dd>0.23 s</dd><dt>to read a day of real logs, 87 MB, on a shared 6-CPU server</dt></div>
-    <div><dd>9 MB</dd><dt>of memory while it runs</dt></div>
+    <div><dd>0</dd><dt>network connections, locks, or files opened for writing</dt></div>
+    <div><dd>0.16 s</dd><dt>to read a day of real logs, 129 MB, on a shared 6-CPU server</dt></div>
+    <div><dd>14 MB</dd><dt>of memory while it follows them</dt></div>
   </dl>
 </section>
 

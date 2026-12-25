@@ -1,6 +1,6 @@
 # How it works
 
-Bloodlet is about 4,000 lines of [Blood](https://github.com/anomalyco/blood). It turns four kinds of log into one
+Bloodlet is about 5,000 lines of [Blood](https://github.com/anomalyco/blood). It turns four kinds of log into one
 kind of event, adds them up, and draws the result.
 
 ## No proxy
@@ -18,7 +18,20 @@ goes. From then on it remembers how far it got in each file and reads only what 
 waits for its other half.
 
 OpenCode keeps a SQLite database instead. Bloodlet checks the file's size and time, opens it read-only when they
-change, reads the new rows and closes it again, so OpenCode never waits for a lock.
+change, reads the new rows and closes it again.
+
+## Read-only, enforced
+
+Everything runs on top of a layer that refuses to create, change, rename, remove or lock a file, no matter which
+library asks. Only `--update-prices` runs without it, to save its own list.
+
+SQLite's readers normally take locks and note their place in a shared index next to the database. That is a write,
+so Bloodlet does without: it reads the database and its write-ahead log directly. In return it has to check that OpenCode
+did not tidy up in the meantime. If it did, Bloodlet reads again, and messages it has already counted don't
+count twice.
+
+Version 0.1.0 did not have this layer. When OpenCode was not running, the SQLite library could rebuild that shared
+index, the `-shm` file. SQLite rebuilds it by itself whenever it needs to, and the data was never touched.
 
 ## Counting once
 
