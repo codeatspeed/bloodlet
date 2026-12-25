@@ -2,17 +2,6 @@
 
 ## Install
 
-With Node.js, on Linux, macOS or Windows:
-
-```sh
-npm install -g bloodlet
-```
-
-The binaries are inside the package, and it has no install script and no dependencies. To uninstall, run
-`npm uninstall -g bloodlet`.
-
-Without Node.js, on Linux or macOS:
-
 ```sh
 curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 ```
@@ -20,7 +9,7 @@ curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 This puts one file in `~/.local/bin`. To uninstall, delete it. Set `BLOODLET_DIR` to put it elsewhere, or
 `BLOODLET_VERSION` to choose a release.
 
-Without Node.js, on Windows, in PowerShell:
+On Windows, in PowerShell:
 
 ```powershell
 irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
