@@ -4,6 +4,8 @@
   scripts/closing.py BLOODLET opencode|opencode1|codex|agy [PROGRAM]
 
 Opens two sessions in one folder, quits one and kills the other, and prints how long Bloodlet took to notice.
+With `opencode` and `codex`, a window without a session stays open there all along. Run it once at a time for each
+agent: Bloodlet sees every process on the machine, so two runs mistake each other's for their own.
 Linux only; needs `pip install pyte`. Everything happens in a home of its own, against a made-up model on this
 machine, so it needs no account and costs nothing. `opencode` is version 2 or later; `opencode1` uses version 1's
 `opencode run`. Antigravity needs an account, so `agy` is a stand-in with its name and its format of transcript.
@@ -134,6 +136,7 @@ else:
                 if len(n)>seen: seen=len(n); time.sleep(2); return t
                 time.sleep(.5)
         print('no answer on screen:\n'+t.text()); sys.exit(1)
+    idle=Tui(cmd,home,cwd); idle.wait(lambda x:'Ask' in x,30); time.sleep(1)
     a=session(); b=session()
     def quit_():
         a.send('\x03'); time.sleep(.4); a.send('\x03'); e=time.time()+8
@@ -147,6 +150,7 @@ try:
     kill_(); r,s=until(lambda s:len(s)==2 and not open_(s)); print(which,'| second killed:',r,s)
 finally:
     j.kill()
+    if which in ('codex','opencode'): idle.kill()
     out=subprocess.run(['pgrep','-f','serve --service|app-server'],capture_output=True,text=True).stdout.split()
     for p in out:
         try:

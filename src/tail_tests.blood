@@ -422,6 +422,33 @@ test "sessions without marks: each closes with the process in its folder, and on
     assert shown(e) == "a"
 }
 
+test "sessions without marks: another window in the folder doesn't keep a closed one" {
+    let e = Engine.new(Pricing.new(), NOW)
+    let held: Vec<Hold> = []
+    e.advance(NOW)
+    heard(mut e, .Codex, "a", "web", NOW - 20_000)
+    // The first has been idle since it was opened; the second shows the session.
+    let idle = AgentProcess { agent: .Codex, ..window(1, "web", NOW - 90_000) }
+    let used = AgentProcess { agent: .Codex, ..window(2, "web", NOW - 60_000) }
+    e.match_processes(mut held, .Codex, [idle.clone(), used.clone()])
+    assert shown(e) == "a"
+    for _ in 0..3 {
+        e.advance(e.now_ms + 1_000)
+        e.match_processes(mut held, .Codex, [idle.clone()])
+        assert shown(e) == ""
+    }
+    // The idle window goes on with it after all.
+    heard(mut e, .Codex, "a", "web", NOW + 4_000)
+    e.advance(NOW + 5_000)
+    e.match_processes(mut held, .Codex, [idle.clone()])
+    assert shown(e) == "a"
+    // It closes too, and the session is continued by a new one.
+    e.match_processes(mut held, .Codex, [])
+    assert shown(e) == ""
+    e.match_processes(mut held, .Codex, [AgentProcess { agent: .Codex, resumes: true, ..window(3, "web", NOW + 9_000) }])
+    assert shown(e) == "a"
+}
+
 test "sessions without marks: one that has just been busy stays, and a server that may show any keeps the quiet ones" {
     let e = Engine.new(Pricing.new(), NOW)
     let held: Vec<Hold> = []
@@ -475,6 +502,14 @@ test "Codex's marks are not believed while a server in the background holds them
 priv layer CodexServed: Processes {
     fn agents(_now_ms: i64, mut _others: Set<u64>) -> Option<Vec<AgentProcess>> { .Some([AgentProcess { agent: .Codex, pid: 5, folder: "api" }, AgentProcess { agent: .Codex, pid: 6, background: true }]) }
     fn runs(_pid: u64) -> bool { false }
+}
+
+test "a process that has ended is not one that runs, though it is still listed" {
+    let rest = " 1 2 3 0 -1 4 5 6 7 8 9 10 11 12 13 20 0 1 98765 1 2"
+    assert stat_words("77 (codex) S$rest")[19] == "98765"
+    assert stat_words("77 (a) b) R$rest")[19] == "98765"
+    assert stat_words("77 (codex) Z$rest").len() == 0
+    assert stat_words("").len() == 0
 }
 
 test "this system can be asked for its processes" {

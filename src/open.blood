@@ -82,6 +82,10 @@ priv fn may_show(p: AgentProcess, s: Session) -> bool {
     (p.resumes && p.session.len() == 0) || p.started_ms <= s.last_ms
 }
 
+/// Whether a process may take up a session whose own window has closed. Another window that was open all
+/// along doesn't: only one that was started to go on with it.
+priv fn takes_up(p: AgentProcess, s: Session) -> bool { p.resumes && ((p.session.len() > 0 && p.session == s.id) || p.started_ms >= s.last_ms) }
+
 /// Matches the agent's processes with its sessions. A session is closed once its process has ended.
 /// One that no process shows is closed when it is quiet too: it may be another window's, or be going
 /// on in the background.
@@ -97,12 +101,13 @@ pub fn Engine.match_processes(mut e: Engine, mut held: Vec<Hold>, agent: Agent, 
     for i in order {
         let s = e.sessions[i]
         if held.any({ h => h.agent == agent && h.session == s.key }) { continue }
+        let left = ended.any({ k => k == s.key }) || (s.closed && s.seen_open && s.last_ms <= s.closed_ms)
         // Of the processes free to show it, one that asked for it, or else the last that began before it.
         let best: Option<u64> = .None
         let rank: i64 = 0
         for k in 0..processes.len() {
             let p = processes[k]
-            if !may_show(p, s) { continue }
+            if !may_show(p, s) || (left && !takes_up(p, s)) { continue }
             let shown = held.find({ h => h.agent == agent && h.pid == p.pid })
             if shown is .Some(h) {
                 // It has gone on to this session if the one it showed has long been quiet.

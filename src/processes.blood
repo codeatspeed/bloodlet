@@ -108,14 +108,28 @@ pub layer SystemProcesses: Processes needs { std.sys.Fs, SystemCalls } {
             _ => .None
         }
     }
-    // One that has ended, but whose parent hasn't noticed, still has a number and no folder.
-    fn runs(pid: u64) -> bool { std.os.target() is .Linux && (try std.sys.Fs.read_link("/proc/$pid/cwd")) is .Ok(_) }
+    fn runs(pid: u64) -> bool { std.os.target() is .Linux && stat_words(proc_text("/proc/$pid/stat")).len() > 0 }
 }
 
 // Linux
 
 priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
     try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()) } catch { std.sys.IoError { .. } => "" }
+}
+
+/// What `/proc/<pid>/stat` says after the name, which may hold anything. Empty for a process that has
+/// ended: it stays listed, under its name, until its parent takes note.
+pub fn stat_words(stat: str) -> Vec<str> {
+    let at = try { stat.rfind(")")? } catch { std.NotFound { .. } => return [] }
+    let words = stat[at + 1..stat.len()].trim().split(" ")
+    if words.len() < 20 || words[0] is "Z" | "X" { return [] }
+    words
+}
+
+/// The user a process runs as.
+priv fn user_of(pid: str) -> str needs { std.sys.Fs } {
+    for l in proc_text("/proc/$pid/status").lines() { if l.starts_with("Uid:") { return l.clone() } }
+    ""
 }
 
 /// Listing the processes is quick; reading the name of each is not. So one that was something else is
@@ -140,12 +154,10 @@ priv fn linux_agents(now_ms: i64, mut others: Set<u64>) -> Option<Vec<AgentProce
         let line = proc_text("$dir/cmdline").split("\0")
         let args: Vec<str> = []
         for i in 1..std.num.max(line.len(), 1) { args.push(line[i].clone()) }
-        // Another user's: we may not ask where it runs, and could not read its sessions.
-        let cwd = try { std.sys.Fs.read_link("$dir/cwd")? } catch { std.sys.IoError { .. } => if name.starts_with("codex") { "" } else { continue } }
-        let stat = proc_text("$dir/stat")
-        let at = try { stat.rfind(")")? } catch { std.NotFound { .. } => continue }
-        let words = stat[at + 1..stat.len()].trim().split(" ")
-        if words.len() < 20 { continue }
+        let words = stat_words(proc_text("$dir/stat"))
+        if words.len() == 0 { continue }
+        // Another user's: we could not read its sessions. Codex may hide where it runs from its own user too.
+        let cwd = try { std.sys.Fs.read_link("$dir/cwd")? } catch { std.sys.IoError { .. } => if user_of(d.name) == user_of("self") { "" } else { continue } }
         // In hundredths of a second since the system started, whatever the machine.
         let ticks = words[19].parse_i64() ?? 0
         if agent_process(name, args, pid, basename(cwd), booted_ms + ticks * 10) is .Some(p) { out.push(p) }
@@ -181,6 +193,8 @@ priv fn mac_agents() -> Option<Vec<AgentProcess>> needs { SystemCalls } {
         // `proc_bsdinfo`: when it started, in seconds and millionths.
         let about: Vec<u8> = Vec.filled(136, 0)
         if SystemCalls.mac_info(id, 3, 0, mut about, 136) != 136 { continue }
+        // 5 is a process that has ended, until its parent takes note.
+        if u32_at(about, 4) == 5 { continue }
         let started_ms = (u64_at(about, 120) * 1000 + u64_at(about, 128) / 1000).to_i64()
         // `proc_vnodepathinfo`: the folder it is in comes first, its path after 152 bytes of other facts.
         let where: Vec<u8> = Vec.filled(2352, 0)
