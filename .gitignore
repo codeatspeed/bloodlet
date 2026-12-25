@@ -8,6 +8,5 @@
 *.obj
 /bloodlet
 node_modules/
-/npm/*/bin/bloodlet
-/npm/*/bin/bloodlet.exe
+/npm/bin/
 /dist/

@@ -7,6 +7,7 @@ catch the one that is stuck in a loop. It reads the logs they already write, fin
 subscription and who on an API key, and nothing leaves your machine.
 
 ```sh
+npm install -g bloodlet
 bloodlet --demo      # a simulated runaway loop
 bloodlet             # your own sessions
 ```

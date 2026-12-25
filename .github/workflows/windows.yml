@@ -1,11 +1,10 @@
-# Builds the Windows binary, tests it on Windows, and keeps it for the release. The other binaries are
-# built by scripts/build-release.sh; this one needs Microsoft's libraries to link.
+# Builds the Windows binary and tests it on Windows. release.yml runs this for every release, and it can be
+# started by hand. This binary needs Microsoft's libraries to link; scripts/build-release.sh builds the others.
 name: Windows
 
 on:
   workflow_dispatch:
-  push:
-    branches: [windows]
+  workflow_call:
 
 permissions:
   contents: read
@@ -48,18 +47,18 @@ jobs:
           # with Windows. The linker looks at these libraries first, so that part goes into the binary.
           LINK: libcmt.lib libvcruntime.lib /NODEFAULTLIB:libucrt.lib
         run: |
-          New-Item -ItemType Directory -Force npm\win32-x64\bin | Out-Null
-          blood build --release --target x86_64-pc-windows-msvc -o npm\win32-x64\bin\bloodlet.exe
+          New-Item -ItemType Directory -Force npm\bin\win32-x64 | Out-Null
+          blood build --release --target x86_64-pc-windows-msvc -o npm\bin\win32-x64\bloodlet.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Get-Item npm\win32-x64\bin\bloodlet.exe | Format-List Length
-          $needs = llvm-readobj --coff-imports npm\win32-x64\bin\bloodlet.exe | Select-String 'Name: (.*\.dll)' | ForEach-Object { $_.Matches.Groups[1].Value }
+          Get-Item npm\bin\win32-x64\bloodlet.exe | Format-List Length
+          $needs = llvm-readobj --coff-imports npm\bin\win32-x64\bloodlet.exe | Select-String 'Name: (.*\.dll)' | ForEach-Object { $_.Matches.Groups[1].Value }
           "Needs: $needs"
           if (-not $needs -or $needs -match 'vcruntime|msvcp') { throw 'it needs a DLL that is not part of Windows' }
       - uses: actions/upload-artifact@v7
         if: matrix.task == 'build'
         with:
           name: bloodlet-win32-x64
-          path: npm/win32-x64/bin/bloodlet.exe
+          path: npm/bin/win32-x64/bloodlet.exe
       - name: Run it
         if: matrix.task == 'build'
         shell: bash
@@ -67,11 +66,11 @@ jobs:
           SCREEN: screen.ansi
         run: |
           pip install --quiet pywinpty==3.1.2
-          scripts/smoke.sh "$PWD/npm/win32-x64/bin/bloodlet.exe"
+          scripts/smoke.sh "$PWD/npm/bin/win32-x64/bloodlet.exe"
       - uses: actions/upload-artifact@v7
         if: matrix.task == 'build'
         with:
-          name: screen
+          name: windows-screen
           path: screen.ansi
       # The installer, with downloads that come from this build: once as it should be, and once damaged.
       - name: Install it
@@ -79,7 +78,7 @@ jobs:
         shell: pwsh
         run: |
           $dist = "$env:RUNNER_TEMP\dist"; New-Item -ItemType Directory $dist | Out-Null
-          Compress-Archive npm\win32-x64\LICENSE, npm\win32-x64\bin\bloodlet.exe "$dist\bloodlet-windows-x64.zip"
+          Compress-Archive LICENSE, npm\bin\win32-x64\bloodlet.exe "$dist\bloodlet-windows-x64.zip"
           "$((Get-FileHash "$dist\bloodlet-windows-x64.zip").Hash.ToLower())  bloodlet-windows-x64.zip" | Out-File -Encoding ascii "$dist\SHA256SUMS"
           @'
           $ErrorActionPreference = 'Stop'

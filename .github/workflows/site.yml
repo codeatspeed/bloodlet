@@ -1,3 +1,4 @@
+# Builds the website and puts it on GitHub Pages: when it changes, and after a release, for the version it shows.
 name: Site
 
 on:
@@ -32,7 +33,12 @@ jobs:
           cache: npm
           cache-dependency-path: site/package-lock.json
       - run: npm ci
-      - run: npm run build
+      - name: Build it, with the release people get today
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export RELEASE="$(gh release view --json tagName,publishedAt)"
+          npm run build
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

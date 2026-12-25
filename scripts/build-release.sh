@@ -1,10 +1,10 @@
 #!/bin/sh
-# Builds release binaries into npm/<platform>/bin/.
+# Builds release binaries into npm/bin/<platform>/.
 #
 #   scripts/build-release.sh [linux-x64] [linux-arm64] [darwin-arm64] [darwin-x64]
 #
 # With no arguments it builds all four; .github/workflows/windows.yml builds the one for Windows,
-# which needs Microsoft's libraries. `blood` and clang/lld 18 or later must be on PATH. On a Mac
+# which needs Microsoft's libraries. .github/workflows/release.yml runs both. `blood` and clang/lld 18 or later must be on PATH. On a Mac
 # the darwin targets need only the Xcode command line tools, and use Apple's linker. Also set:
 #   MUSL_X64     a musl sysroot for x86-64          (linux-x64)
 #   MUSL_ARM64   a musl sysroot for arm64           (linux-arm64)
@@ -23,7 +23,7 @@ for t in ${*:-linux-x64 linux-arm64 darwin-arm64 darwin-x64}; do
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   cp -r src package.blood package.lock "$work"
-  out="$root/npm/$t/bin/bloodlet"
+  out="$root/npm/bin/$t/bloodlet"
   mkdir -p "$(dirname "$out")"
   cd "$work"
   case $t in

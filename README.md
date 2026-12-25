@@ -18,6 +18,12 @@ an API key. It never sits between an agent and its provider, and it cannot write
 ## Install
 
 ```sh
+npm install -g bloodlet
+```
+
+Or without Node.js:
+
+```sh
 curl -fsSL https://codeatspeed.github.io/bloodlet/install.sh | sh
 ```
 
@@ -30,7 +36,7 @@ irm https://codeatspeed.github.io/bloodlet/install.ps1 | iex
 For Linux (x64 and arm64), macOS 15 or later (Apple silicon and Intel), and 64-bit Windows 10 or later. The script
 ([sh](site/public/install.sh), [PowerShell](site/public/install.ps1)) downloads one file from the
 [latest release](https://github.com/codeatspeed/bloodlet/releases/latest), compares its checksum, and puts it in
-`~/.local/bin`, or `%LOCALAPPDATA%\Programs\bloodlet` on Windows. It is not on npm yet.
+`~/.local/bin`, or `%LOCALAPPDATA%\Programs\bloodlet` on Windows.
 
 ```sh
 bloodlet --demo  # 15 seconds of a simulated runaway loop; reads none of your logs
@@ -89,14 +95,25 @@ git clone https://github.com/codeatspeed/bloodlet && cd bloodlet
 blood pkg fetch                                        # once, for the libraries it uses
 blood check && blood test
 BLOOD_CPU=generic blood build --release -o bloodlet
-scripts/build-release.sh                               # the binaries for Linux and macOS
-gh workflow run windows.yml                            # the one for Windows, built and tested there
-scripts/package-release.sh dist                        # the archives and checksums of a release
-node --test npm/shim.test.mjs
+node --test npm/test.mjs                               # the npm launcher
 scripts/prices.sh ./bloodlet                           # before a release: fresh prices
 bench/bench.py ./bloodlet                              # speed and memory, against targets
 cd site && npm ci && npm run dev                       # the website
 ```
+
+### Releasing
+
+Set the version in `package.blood`, `src/main.blood`, `src/ui/tsp.blood` and `npm/package.json`; a test compares them.
+Then push a tag:
+
+```sh
+git push origin main:try-release                       # a rehearsal: builds and tests all of it, publishes nothing
+git tag v0.2.0 && git push origin main v0.2.0
+```
+
+[release.yml](.github/workflows/release.yml) builds all five binaries, installs the npm package on each platform and
+tests it, makes the GitHub release, and puts the version on the website. Then it waits twice: for a yes on GitHub to
+hand the package to npm, and for approval on npmjs.com. No npm token is stored anywhere.
 
 ## License
 

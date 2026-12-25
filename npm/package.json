@@ -1,0 +1,13 @@
+{
+  "name": "bloodlet",
+  "version": "0.2.0",
+  "description": "htop for AI coding agents: what each one burns, how much of its plan is left, and which is stuck in a loop. Read-only, no proxy.",
+  "license": "MIT",
+  "homepage": "https://codeatspeed.github.io/bloodlet/",
+  "repository": { "type": "git", "url": "git+https://github.com/codeatspeed/bloodlet.git", "directory": "npm" },
+  "bin": { "bloodlet": "cli.js" },
+  "files": ["cli.js", "bin"],
+  "engines": { "node": ">=16" },
+  "os": ["linux", "darwin", "win32"],
+  "keywords": ["claude-code", "codex", "opencode", "antigravity", "ai", "agents", "tokens", "cost", "monitor", "htop", "tui", "cli"]
+}
