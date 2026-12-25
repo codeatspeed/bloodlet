@@ -3,7 +3,7 @@
 /// anyone there speaks it; anywhere else the dashboard draws cells as usual.
 namespace bloodlet
 
-priv const TSP_HELLO: str = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"bloodlet\",\"ver\":\"0.2.0\"}\x1b\\\x1b[c"
+priv const TSP_HELLO: str = "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"bloodlet\",\"ver\":\"0.3.0\"}\x1b\\\x1b[c"
 priv const TSP_OPEN: str = "\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\",\"title\":\"bloodlet\",\"font\":\"sans\",\"closable\":true}\x1b\\"
 priv const TSP_CLOSE: str = "\x1b_tsp;x;{\"id\":\"app\",\"keep\":false}\x1b\\"
 /// Every terminal answers the DA1 request within a round trip; one that doesn't isn't waited for.

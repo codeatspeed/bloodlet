@@ -12,7 +12,7 @@ bench/bench.py ./bloodlet --check         # fails if a target is missed
 Measured on 2026-12-25 with the static Linux x64 builds, on a shared 6-CPU server. Times are the best of 15
 runs, because other work on the machine only ever adds to them.
 
-| | Target | 0.1.0 | 0.2.0 | After 0.2.0 |
+| | Target | 0.1.0 | 0.2.0 | 0.3.0 |
 | --- | --- | --- | --- | --- |
 | First paint, no agent on the machine | 5 ms | 5.3 ms | 5.1 ms | 4.1 ms |
 | First paint, 100 MB of logs waiting | 5 ms | 6.2 ms | 4.4 ms | 4.8 ms |

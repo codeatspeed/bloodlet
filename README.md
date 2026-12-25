@@ -194,7 +194,7 @@ Then push a tag:
 
 ```sh
 git push origin main:try-release                       # a rehearsal: builds and tests all of it, publishes nothing
-git tag v0.2.0 && git push origin main v0.2.0
+git tag v0.3.0 && git push origin main v0.3.0
 ```
 
 [release.yml](.github/workflows/release.yml) builds all five binaries, installs the npm package on each platform and
